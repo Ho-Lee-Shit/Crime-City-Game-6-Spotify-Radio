@@ -1,0 +1,37 @@
+# Crime City Game 6 Spotify Radio settings.
+# Copy this file to vi_radio.toml next to vi_radio.asi and remove the leading # from lines you want to change.
+# Every setting is optional. Values are not case sensitive. The last line with a key wins.
+
+# Album cover as the station icon. The cover comes from Windows media controls.
+# album_art = false
+
+# Measure Spotify local files and turn down ones that are too loud for the station.
+# normalize_local_files = true
+# Loudness target for local files. Range: -30 to -5. Streamed tracks still use the game -14 LUFS target.
+# local_files_lufs = -14
+
+# Car-audio tone correction. Set car_compensation = false to bypass all three values below.
+# car_compensation = true
+# Overall gain before the game path. Range: -12 to 12.
+# car_gain_db = 4.0
+# Bass shelf at 100 Hz. Range: 0 to 12.
+# car_bass_db = 6.0
+# Treble shelf at 8 kHz. Range: -12 to 12.
+# car_treble_db = 2.0
+
+# Hold d-pad left and press B for next or X for previous. Circle and Square on a DualSense.
+# controller_skip = true
+
+# Pause Spotify if it was already playing when the game world loaded.
+# pause_on_start = true
+
+# Let radios in the world that are tuned to the station play Spotify too.
+# world_radios = false
+
+# Stable release updates. Values: on, ask, off. true and false also work.
+# This fork defaults to off because the update paths still point at the original project.
+# See README.md before turning this on.
+# auto_update = off
+
+# Release candidate updates. Values: off, on, ask.
+# auto_update_rc = off
