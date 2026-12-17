@@ -19,11 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
--------------------------------------------------------------------------------
-This license covers LimPack's own work in this repository. Parts that come from
-other projects keep their own licenses and copyright notices:
-  - vi_radio/          fork of c4k3ss/GTA-VI-Spotify-Radio, MIT, Copyright (c) 2026 c4k3ss
-                       (see vi_radio/LICENSE and vi_radio/NOTICE.md)
-  - vise/ and the VISE files of the release package: letilav0/VISE, MIT
-  - Rust crates compiled into the .asi files: see THIRD-PARTY-NOTICES.md
