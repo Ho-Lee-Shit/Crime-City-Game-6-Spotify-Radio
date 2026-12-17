@@ -1,0 +1,28 @@
+[package]
+name = "spotify_phone"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ureq = "3"
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+# Windows' media controls (SMTC): local play/pause/skip, song info and cover
+windows = { version = "0.62", features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Com",
+    # Spotify's window title, to find its session when Windows names it "Chromium.<id>"
+    "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+# tests only: compiles scripts/spotify_phone.luau with the real Luau compiler (syntax check)
+mlua = { version = "0.11", features = ["luau"] }
