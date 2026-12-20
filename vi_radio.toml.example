@@ -28,6 +28,11 @@
 # Let radios in the world that are tuned to the station play Spotify too.
 # world_radios = false
 
+# Detailed diagnostic log next to the addon. Off by default: routine start-up
+# details, hex dumps and periodic audio statistics are then not written.
+# Errors and important state changes are always logged.
+# verbose_log = false
+
 # Stable release updates. Values: on, ask, off. true and false also work.
 # This fork defaults to off because the update paths still point at the original project.
 # See README.md before turning this on.

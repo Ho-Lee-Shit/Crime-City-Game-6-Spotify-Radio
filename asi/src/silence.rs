@@ -14,7 +14,7 @@
 //! the DLL unloads and the next load adopts it. A DLL-side hook left a gap on every reload: with the station selected,
 //! ensure_streams retries the music create each frame and got a VCRR song in the ~1 s between unload and load
 //! (2026-12-08 18:49). The clone also stays on the wheel after an unload, so it keeps its guard.
-use crate::{hook, log};
+use crate::{hook, log, verbose};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE};
@@ -83,7 +83,7 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
         std::ptr::write_volatile((page + D_CLONE) as *mut u64, clone as u64);
         std::ptr::write_volatile((page + D_KEEP) as *mut u64, keep(image));
         GUARD.store(page, Ordering::SeqCst);
-        log(&format!("silence: guard already in place at {page:#x}, adopted (blocked {}, passed {}, last blocked from image+{:#x})",
+    verbose(&format!("silence: guard already in place at {page:#x}, adopted (blocked {}, passed {}, last blocked from image+{:#x})",
             q(page + D_BLOCKED), q(page + D_PASSED), (q(page + D_LAST) as usize).wrapping_sub(image)));
         return Ok(());
     }
@@ -97,7 +97,7 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     hook::patch_n(site, &PROLOGUE, &hook::jmp_rel32(site, page + CODE, PROLOGUE.len()))
         .map_err(|cur| format!("create_stream entry has unexpected bytes {cur:02x?} (another patch active?): guard NOT installed"))?;
     GUARD.store(page, Ordering::SeqCst);
-    log(&format!("silence: guard installed at {page:#x} ({} bytes of code, clone {clone:#x})", code.len()));
+    verbose(&format!("silence: guard installed at {page:#x} ({} bytes of code, clone {clone:#x})", code.len()));
     Ok(())
 }
 
@@ -110,7 +110,7 @@ pub fn set_pass(pass: bool) {
     let clone = crate::setup::CLONE.load(Ordering::SeqCst);
     if clone == 0 { return; }
     unsafe { std::ptr::write_volatile((page + D_CLONE) as *mut u64, if pass { 1 } else { clone as u64 }); }
-    log(&format!("silence: guard {} our station's streams", if pass { "passes" } else { "blocks" }));
+    verbose(&format!("silence: guard {} our station's streams", if pass { "passes" } else { "blocks" }));
 }
 
 /// On DLL unload: the guard stays (it holds no reference to this DLL); log its counters.

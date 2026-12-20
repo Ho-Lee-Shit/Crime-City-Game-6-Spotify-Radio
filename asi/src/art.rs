@@ -5,7 +5,7 @@
 //! Spotify can update the thumbnail a moment after the title, so each song's cover is read at once and then several
 //! times in its first seconds (FETCH_AT). A read only decodes when the thumbnail's bytes differ from the last decoded
 //! (a few ms otherwise); a read that gives the cover already shown changes nothing.
-use crate::log;
+use crate::{log, verbose};
 use std::time::{Duration, Instant};
 use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
@@ -35,7 +35,7 @@ pub struct Art {
 
 impl Art {
     pub fn new(on: bool) -> Self {
-        if on { log("art: album_art = true: the wheel icon shows the song's album cover"); }
+        if on { verbose("art: album_art = true: the wheel icon shows the song's album cover"); }
         Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None }
     }
 

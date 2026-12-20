@@ -5,7 +5,7 @@
 //! volumes), Windows' call ducking setting, Spotify's audio settings (once per run) and Spotify's own volume slider
 //! (from its accessibility tree, read only; also logged when it moves while our station plays). beat.rs logs the
 //! capture's level either side of each change.
-use crate::log;
+use crate::verbose;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -31,12 +31,12 @@ impl Diag {
     /// After every link tick, so after inject.rs's volume step (link thread, COM up).
     pub fn tick(&mut self, artists: &mut crate::artists::Artists) {
         if let Some(lowered) = crate::inject::take_volume_event() {
-            log(if lowered { "diag: Spotify lowered; its audio sessions now:" } else { "diag: Spotify's volume put back; its audio sessions now:" });
-            for l in unsafe { sessions() } { log(&format!("diag:   {l}")); }
-            log(&format!("diag: Windows' call ducking: {}", ducking()));
+            verbose(if lowered { "diag: Spotify lowered; its audio sessions now:" } else { "diag: Spotify's volume put back; its audio sessions now:" });
+            for l in unsafe { sessions() } { verbose(&format!("diag:   {l}")); }
+            verbose(&format!("diag: Windows' call ducking: {}", ducking()));
             if !self.prefs_logged {
                 self.prefs_logged = true;
-                log(&format!("diag: Spotify's audio settings: {}", audio_prefs()));
+                verbose(&format!("diag: Spotify's audio settings: {}", audio_prefs()));
             }
             self.read_slider(artists, true);
         } else if crate::inject::feeding() && self.last_slider.map(|t| t.elapsed() >= SLIDER_EVERY).unwrap_or(true) {
@@ -52,11 +52,11 @@ impl Diag {
                 let moved = self.slider.map(|s| (s - v).abs() > 0.005).unwrap_or(true);
                 if always || moved {
                     let was = match self.slider { Some(s) if moved => format!(" (was {:.0}%)", s * 100.0), _ => String::new() };
-                    log(&format!("diag: Spotify's own volume slider: {:.0}%{was}", v * 100.0));
+                    verbose(&format!("diag: Spotify's own volume slider: {:.0}%{was}", v * 100.0));
                     self.slider = Some(v);
                 }
             }
-            None if always => log("diag: Spotify's own volume slider: not found (its window closed, or its page not ready)"),
+            None if always => verbose("diag: Spotify's own volume slider: not found (its window closed, or its page not ready)"),
             None => {}
         }
     }

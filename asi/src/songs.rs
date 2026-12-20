@@ -16,7 +16,7 @@
 //! first (VISE's core does, issues #8/#10): ours then goes in front of its hook (hook::detour). If a hook cannot go in
 //! at all, the station still plays (lib.rs starts the link anyway), only without the song's name.
 use crate::game::*;
-use crate::{hook, log};
+use crate::{hook, log, verbose};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
@@ -168,7 +168,7 @@ pub unsafe fn install(image: usize) -> Result<(usize, usize, usize), String> {
     }
     // only now: a failed install must not count as done (the check at the top)
     TITLE_BUF.store(tbuf, Ordering::SeqCst); ARTIST_BUF.store(abuf, Ordering::SeqCst);
-    log(&format!("songs: hooks in (title keys {:#010x}+0..{NKEYS}, artist keys {:#010x}+0..{NKEYS}, donor-label dictionary {}); buffers title {tbuf:#x} artist {abuf:#x}, generation {:#x}",
+    verbose(&format!("songs: hooks in (title keys {:#010x}+0..{NKEYS}, artist keys {:#010x}+0..{NKEYS}, donor-label dictionary {}); buffers title {tbuf:#x} artist {abuf:#x}, generation {:#x}",
         TITLE_KEY.load(Ordering::SeqCst), ARTIST_KEY.load(Ordering::SeqCst), if label_hook { "hooked" } else { "NOT hooked" }, data + GEN_OFF));
     Ok((tbuf, abuf, data + GEN_OFF))
 }

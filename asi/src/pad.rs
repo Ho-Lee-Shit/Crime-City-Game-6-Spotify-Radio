@@ -4,7 +4,7 @@
 //! reports (hidpad.rs). link.rs acts on a press only while the game plays our station. `controller_skip = false` in
 //! vi_radio.toml turns it off. The game sees the buttons too (with the wheel open X and B do nothing there).
 
-use crate::log;
+use crate::{log, verbose};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -123,9 +123,9 @@ fn note(last: u16, now: u16, front: bool) {
 
 fn run() {
     let xi = xinput();
-    match xi { Some(_) => log("pad: hold d-pad left (radio wheel) and press B = next song, X = previous"),
-               None => log("pad: XInput not found (a DualSense is still read over HID)") }
-    log("pad: a DualSense: hold d-pad left and press Circle = next song, Square = previous");
+    match xi { Some(_) => verbose("pad: hold d-pad left (radio wheel) and press B = next song, X = previous"),
+               None => verbose("pad: XInput not found (a DualSense is still read over HID)") }
+    verbose("pad: a DualSense: hold d-pad left and press Circle = next song, Square = previous");
     let mut last = [0u16; 4];
     let mut connected = [false; 4];
     // a DualSense is not an XInput device and vodka reads it over HID (hidpad.rs); read here only while no XInput pad

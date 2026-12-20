@@ -9,7 +9,7 @@
 //! with a 0.3 gain) and published as BPM + the time of one beat on the QPC clock (seconds). dance.rs turns them into
 //! the fake stream's tempo (+0x360) and beat offset (+0x364).
 //! Unload: stop() waits for the thread; called from vi_link_stop before FreeLibrary.
-use crate::log;
+use crate::{log, verbose};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -104,7 +104,7 @@ pub fn start() {
     DEAD.store(false, Ordering::SeqCst);
     CAPTURE_READY.store(false, Ordering::SeqCst);
     match std::thread::Builder::new().name("vi_radio beat".into()).spawn(run) {
-        Ok(h) => { *t = Some(h); log("beat: thread started"); }
+    Ok(h) => { *t = Some(h); verbose("beat: thread started"); }
         Err(e) => log(&format!("beat: thread spawn failed: {e}")),
     }
 }
@@ -150,7 +150,7 @@ fn run() {
             if !nap(2000) { break; }
             continue;
         };
-        if announced != pid { log(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
+    if announced != pid { verbose(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
         // half-updated is replaced
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
@@ -315,7 +315,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
                 crate::inject::push(Some(&stereo), frames as usize, now);
             }
             let _ = cap.ReleaseBuffer(frames);
-            if let Some(l) = around_line { log(&l); }
+        if let Some(l) = around_line { verbose(&l); }
             dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
         }
         if res.is_err() { break; }
@@ -723,7 +723,7 @@ impl Dsp {
                 if self.cand_n > 0 && (bpm_m / self.cand - 1.0).abs() < 0.04 { self.cand_n += 1; } else { self.cand = bpm_m; self.cand_n = 1; }
                 let octave = near(2.0) || near(0.5) || near(1.5) || near(2.0 / 3.0);
                 if self.cand_n >= if octave { 12 } else { 4 } {
-                    log(&format!("beat: tempo {:.1} -> {:.1} BPM", self.bpm, self.cand));
+            verbose(&format!("beat: tempo {:.1} -> {:.1} BPM", self.bpm, self.cand));
                     self.bpm = self.cand; self.beat = beat_t; self.cand_n = 0; self.miss_n = 0;
                 }
             }
@@ -742,7 +742,7 @@ impl Dsp {
         UPDATED.store(now_s().to_bits(), Ordering::Relaxed);
         let now = now_s();
         if (self.bpm - self.logged_bpm).abs() > 1.0 || now - self.last_log > 15.0 {
-            log(&format!("beat: {:.1} BPM (measured {:.1}, pulse {:.2}, level {:.3})", self.bpm, bpm_m, conf, self.loud));
+            verbose(&format!("beat: {:.1} BPM (measured {:.1}, pulse {:.2}, level {:.3})", self.bpm, bpm_m, conf, self.loud));
             self.logged_bpm = self.bpm; self.last_log = now;
         }
     }

@@ -18,7 +18,7 @@
 //! The fake lives in its own page with machine-code vtable stubs (no pointer into this DLL), so a stale reference after
 //! unload stays harmless; the call sites are restored on unload.
 use crate::game::*;
-use crate::{hook, log};
+use crate::{hook, log, verbose};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(crate) const FN_STREAM_FOR: usize = 0x1775ab0;
@@ -124,18 +124,18 @@ unsafe fn fake_or(st: usize, s: usize, si: usize) -> usize {
     }
     FAKES.fetch_add(1, Ordering::Relaxed);
     SITE_FAKE[si].fetch_add(1, Ordering::Relaxed);
-    if !FIRST.swap(true, Ordering::Relaxed) { log(&format!("dance: fake stream handed out for our station (first time, t {t:.1} s)")); }
+        if !FIRST.swap(true, Ordering::Relaxed) { verbose(&format!("dance: fake stream handed out for our station (first time, t {t:.1} s)")); }
     page
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn vi_dance_stats(_: *const u64) -> u32 {
     let c = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-    log(&format!("dance stats: calls {}, while ours current: {} (station 0: {}, our clone: {}, other: {} last {:#x}), fakes {}",
+        verbose(&format!("dance stats: calls {}, while ours current: {} (station 0: {}, our clone: {}, other: {} last {:#x}), fakes {}",
         c(&CALLS), c(&OURS_CUR_CALLS), c(&OURS_CUR_ST0), c(&OURS_CUR_STCLONE), c(&OURS_CUR_OTHER), c(&LAST_OTHER), c(&FAKES)));
-    log(&format!("  withheld (Spotify not playing): {}, music now {}", c(&NO_MUSIC), MUSIC.load(Ordering::Relaxed)));
+        verbose(&format!("  withheld (Spotify not playing): {}, music now {}", c(&NO_MUSIC), MUSIC.load(Ordering::Relaxed)));
     for (i, a) in SITES.iter().chain(DIRECT.iter()).enumerate() {
-        log(&format!("  site image+{a:#x}: all {} ours {} fake {}", c(&SITE_ALL[i]), c(&SITE_OURS[i]), c(&SITE_FAKE[i])));
+            verbose(&format!("  site image+{a:#x}: all {} ours {} fake {}", c(&SITE_ALL[i]), c(&SITE_OURS[i]), c(&SITE_FAKE[i])));
     }
     for a in SITE_ALL.iter().chain(SITE_OURS.iter()).chain(SITE_FAKE.iter()) { a.store(0, Ordering::Relaxed); }
     for a in [&CALLS, &OURS_CUR_CALLS, &OURS_CUR_ST0, &OURS_CUR_STCLONE, &OURS_CUR_OTHER, &FAKES, &NO_MUSIC] { a.store(0, Ordering::Relaxed); }
@@ -195,7 +195,7 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
             Err(cur) => log(&format!("dance: direct site image+{site:#x} has unexpected bytes {cur:02x?}, skipped")),
         }
     }
-    log(&format!("dance: fake stream at {page:#x} ({BPM} BPM), {n}/{NSITES} call sites hooked"));
+    verbose(&format!("dance: fake stream at {page:#x} ({BPM} BPM), {n}/{NSITES} call sites hooked"));
     Ok(())
 }
 

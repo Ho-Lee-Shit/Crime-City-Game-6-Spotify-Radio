@@ -11,7 +11,7 @@
 //! documented layout; checking it against a real pad is what the ignored `live_dualsense` test is for (it opens the
 //! pad and prints what the three buttons do), and the Bluetooth layouts have not been tried on a pad at all.
 //! DualShock 4s are not read.
-use crate::log;
+use crate::verbose;
 use crate::pad::{B, DPAD_LEFT, X};
 use std::mem::ManuallyDrop;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS};
@@ -96,7 +96,7 @@ impl Hid {
         let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         if event.is_null() { CloseHandle(handle); return Err("CreateEventW failed".into()); }
         let len = usize::from(caps.InputReportByteLength);
-        log(&format!("pad: DualSense found over HID ({}, input reports of {len} bytes)", if bluetooth { "Bluetooth" } else { "USB" }));
+    verbose(&format!("pad: DualSense found over HID ({}, input reports of {len} bytes)", if bluetooth { "Bluetooth" } else { "USB" }));
         Ok(Some(Hid { handle, event, bluetooth, ov: ManuallyDrop::new(Box::new(std::mem::zeroed())),
                       buf: ManuallyDrop::new(vec![0u8; len]), pending: false, reports: 0,
                       #[cfg(test)] last: [0; 16] }))

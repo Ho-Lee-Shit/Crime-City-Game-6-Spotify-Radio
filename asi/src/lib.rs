@@ -65,13 +65,37 @@ static mut OUR_MODULE: HMODULE = std::ptr::null_mut();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static mut INSTANCE: HANDLE = std::ptr::null_mut();
 
+/// Detailed diagnostics are opt-in: `verbose_log = true` in vi_radio.toml.
+static VERBOSE_LOG: AtomicBool = AtomicBool::new(false);
+/// One append handle per loaded module. Writes stay unbuffered so a line from a panic is not lost.
+static LOG_FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// Read the logging setting before the first start-up message. Anything but an explicit `true` is the quiet default.
+fn init_logging() {
+    let toml = std::fs::read_to_string(our_dir().join("vi_radio.toml")).unwrap_or_default();
+    VERBOSE_LOG.store(crate::link::toml_bool(&toml, "verbose_log").unwrap_or(false), Ordering::Relaxed);
+}
+
+pub fn verbose_enabled() -> bool {
+    VERBOSE_LOG.load(Ordering::Relaxed)
+}
+
 /// Log file next to the DLL: vi_radio.log (append).
 pub fn log(msg: &str) {
-    let path = our_dir().join("vi_radio.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let mut slot = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        let path = our_dir().join("vi_radio.log");
+        *slot = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+    }
+    if let Some(f) = slot.as_mut() {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let _ = writeln!(f, "{:>6} {}", t % 100000, msg);
     }
+}
+
+/// Routine start-up detail and periodic statistics, written only with `verbose_log = true`.
+pub fn verbose(msg: &str) {
+    if verbose_enabled() { log(msg); }
 }
 
 pub fn our_dir() -> std::path::PathBuf {
@@ -198,7 +222,7 @@ unsafe fn wait_ready(image: usize) -> Option<usize> {
             if !setup::text_known() {
                 let scan_due = m.is_empty() && std::time::Instant::now() >= next_text_scan;
                 if scan_due { next_text_scan = std::time::Instant::now() + std::time::Duration::from_secs(10); }
-                if scan_due && setup::text_scan_finds() { log("ready: station text found by scanning (not at the known address)"); }
+                if scan_due && setup::text_scan_finds() { verbose("ready: station text found by scanning (not at the known address)"); }
                 else { m.push("station texts"); }
             }
             m
@@ -259,6 +283,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
 }
 
 fn start_up() -> u32 { unsafe {
+    init_logging();
     log(&format!("vi_radio loaded from {}", our_dir().display()));
     // one active copy per game process
     let name: Vec<u16> = format!("Local\\vi_radio_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
@@ -307,7 +332,7 @@ fn start_up() -> u32 { unsafe {
         if !nap(1) { RUNNING.store(false, Ordering::SeqCst); return 1; }
     };
     let ts = pe_timestamp(base);
-    log(&format!("image header timestamp {ts:#x}{}", if ts == GAME_TIMESTAMP { "" } else { " (not 1.0.2.1's; edited by the runtime?)" }));
+    verbose(&format!("image header timestamp {ts:#x}{}", if ts == GAME_TIMESTAMP { "" } else { " (not 1.0.2.1's; edited by the runtime?)" }));
     BUILD_OK.store(true, Ordering::SeqCst);
     let Some(r) = wait_ready(base) else { log("start-up stopped (unload requested or radio object gone)"); RUNNING.store(false, Ordering::SeqCst); return 1; };
     if !update::on_start() { RUNNING.store(false, Ordering::SeqCst); return 1; }
@@ -315,10 +340,12 @@ fn start_up() -> u32 { unsafe {
     let _ = write!(s, "radio object {:#x}: stations {} wheel {} current {:#x} radio_on {}", r, game::station_count(r),
                    game::wheel_count(r), game::current_station(r), game::radio_on(r));
     log(&s);
-    for i in 0..game::wheel_count(r) as usize {
-        let st = game::station_at(r, i);
-        let h = if st != 0 { game::station_hash(st) } else { 0 };
-        log(&format!("  wheel[{i}] station {st:#x} hash {h:#010x}"));
+    if verbose_enabled() {
+        for i in 0..game::wheel_count(r) as usize {
+            let st = game::station_at(r, i);
+            let h = if st != 0 { game::station_hash(st) } else { 0 };
+            log(&format!("  wheel[{i}] station {st:#x} hash {h:#010x}"));
+        }
     }
     IMAGE.store(base, Ordering::SeqCst);
     // step 2: the v1 recipe in-process
@@ -351,7 +378,7 @@ fn start_up() -> u32 { unsafe {
 ",
                         std::process::id(), base, r, clone, clone + setup::NAME_OFF, tbuf, abuf, sgen);
     let _ = std::fs::write(our_dir().join("vi_radio_state.json"), state);
-    log(&format!("step 2 done: clone {clone:#x}, state file written"));
+    verbose(&format!("step 2 done: clone {clone:#x}, state file written"));
     // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process. Also without the song text:
     // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
     link::start();

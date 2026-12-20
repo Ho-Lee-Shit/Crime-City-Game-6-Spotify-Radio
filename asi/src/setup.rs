@@ -3,7 +3,7 @@
 //! station label; its text object is retargeted to "Spotify" (The Vault's label is not used). What the clone's music
 //! streams do is silence.rs's and inject.rs's business.
 use crate::game::*;
-use crate::log;
+use crate::{log, verbose};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE,
@@ -65,7 +65,7 @@ pub unsafe fn text_known() -> bool { text_at_known(VAULT_KEY).is_some() }
 
 /// Clone the template into a fresh page and insert it at the end of the wheel. Returns the clone address.
 pub unsafe fn add_station(r: usize) -> Result<usize, String> {
-    if let Some((i, s)) = find_in_list(r, RC_HASH) { CLONE.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
+    if let Some((i, s)) = find_in_list(r, RC_HASH) { CLONE.store(s, Ordering::SeqCst); verbose(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
     let (ti, tpl) = find_in_list(r, TEMPLATE).ok_or("template station (VCRR) not in the list")?;
     let ok = rq(tpl) == tpl && rq(tpl + 0x18) == tpl + 0x20 && rq(tpl + 0x190) == tpl + 0x198 && rq(tpl + 0x268) == tpl + 0x270;
     if !ok { return Err("template self pointers do not match the known layout".into()); }
@@ -102,7 +102,7 @@ pub unsafe fn add_station(r: usize) -> Result<usize, String> {
     wd(page + AS_OFF + 0x38, 0); wd(page + AS_OFF + 0x14, 0xffffffff); a[0x18..0x30].fill(0);
     wd(page + AS_OFF + 0x2c, 0xffffffff); // no stereo submix effect (0 is not "none"; matters once the station plays, item 3)
     a[0x34..0x40].fill(0);                // no physical station slot; the resource at +0x30 stays
-    log(&format!("clone page {page:#x} from template wheel[{ti}] {tpl:#x} (asset {alen:#x} bytes)"));
+    verbose(&format!("clone page {page:#x} from template wheel[{ti}] {tpl:#x} (asset {alen:#x} bytes)"));
     CLONE.store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
     // list insert: list[count] = list[wheel]; count+1; list[wheel] = clone; wheel+1; changed
     let l = r + O_LIST;
@@ -140,11 +140,11 @@ pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
     // Leave the donor's icon key in the row (do not replace it with another station's icon).
     wq(e + 8, icon);
     wd(r + O_CHANGE, 0x00010001);
-    log(&format!("UI row {:#x}: hash {RC_HASH:#x}, donor station label {donor_label:#x}, icon {icon:#x} (donor row)", e));
+    verbose(&format!("UI row {:#x}: hash {RC_HASH:#x}, donor station label {donor_label:#x}, icon {icon:#x} (donor row)", e));
     // Rename the real donor label object now if it is already loaded; the dictionary hook catches it on first lookup
     // if it is loaded later.
     match retarget_donor_label() {
-        Ok(obj) => log(&format!("station label: donor label {donor_label:#x} uses text object {obj:#x}, now \"Spotify\"")),
+        Ok(obj) => verbose(&format!("station label: donor label {donor_label:#x} uses text object {obj:#x}, now \"Spotify\"")),
         Err(e) => log(&format!("station label: donor label {donor_label:#x}: {e}; will retarget on lookup")),
     }
     Ok(())
@@ -152,8 +152,8 @@ pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
 
 /// Find the text key table entry {u32 key, u32 0, u64 obj} for VAULT_KEY whose obj -> {vtable, char* "The Vault"}.
 unsafe fn find_text_obj(key: u32) -> Option<usize> {
-    if let Some(obj) = text_at_known(key) { log("text object found at the known address"); return Some(obj); }
-    log("text object: known address did not match, scanning");
+        if let Some(obj) = text_at_known(key) { verbose("text object found at the known address"); return Some(obj); }
+        verbose("text object: known address did not match, scanning");
     find_text_scan(key)
 }
 
@@ -312,7 +312,7 @@ pub unsafe fn retarget_label_object(obj: usize, source: &str) -> bool {
     if old != buf {
         write_label_text(buf, "Spotify", utf16);
         wq(obj + 8, buf);
-        log(&format!("station label: {source} text object {obj:#x} string {old:#x} -> clone label buffer {buf:#x} (\"Spotify\", {})", if utf16 { "UTF-16" } else { "UTF-8" }));
+        verbose(&format!("station label: {source} text object {obj:#x} string {old:#x} -> clone label buffer {buf:#x} (\"Spotify\", {})", if utf16 { "UTF-16" } else { "UTF-8" }));
     }
     LABEL_OBJ.store(obj, Ordering::SeqCst);
     true
@@ -341,7 +341,7 @@ pub unsafe fn set_name(text: &str) -> Result<usize, String> {
     let buf = clone + NAME_OFF;
     write_name(buf, text);
     TEXT_OBJ.store(obj, Ordering::SeqCst);
-    log(&format!("song-text model {obj:#x} (The Vault's own text and icon are untouched; the station label uses the donor's real label object)"));
+    verbose(&format!("song-text model {obj:#x} (The Vault's own text and icon are untouched; the station label uses the donor's real label object)"));
     Ok(buf)
 }
 pub unsafe fn write_name(buf: usize, text: &str) {

@@ -58,6 +58,7 @@ Your existing `vi_radio.toml` and optional `icon_rgba.bin` can stay.
 | `controller_skip` | `true` | Hold d-pad left and press B for next or X for previous. Circle and Square on a DualSense. |
 | `pause_on_start` | `true` | Pause Spotify if it was already playing when the game world loaded. |
 | `world_radios` | `false` | Let radios in the world tuned to the station play Spotify too. |
+| `verbose_log` | `false` | Write routine startup details and periodic diagnostics to `vi_radio.log`. Errors are always logged. |
 
 The car-audio values are tuned for the measured game audio. If the station sounds wrong in another car or on another audio setup, set `car_compensation = false` or adjust the three values.
 
@@ -68,6 +69,12 @@ Useful notes:
 - `album_art` needs a cover that Spotify exposes through Windows media controls. A song without one shows the built-in icon.
 - `world_radios = true` can keep Spotify running while a tuned radio is out of earshot.
 - `pause_on_start = false` leaves a Spotify session that was already playing alone until the station takes it over.
+
+## Logging
+
+`vi_radio.log` sits next to `vi_radio.asi`. The default log is quiet: it keeps the start-up summary, errors, playback state changes and unload diagnostics. The full station-wheel dump, hook and texture details, raw memory dumps, update polls and periodic audio and beat statistics are only written when `verbose_log = true` is set in `vi_radio.toml`.
+
+Turn verbose logging on when reporting a problem and attach the resulting `vi_radio.log`. The setting is read at start-up, so restart the game after changing it. The log is appended and is never overwritten automatically.
 
 ## Updates
 

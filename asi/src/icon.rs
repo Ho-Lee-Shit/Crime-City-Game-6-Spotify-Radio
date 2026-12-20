@@ -7,7 +7,7 @@
 //! -> D3D layout word 1 = linear, which larp uploads without detiling), then swap the donor row's slot (a hidden
 //! station's icon) to it and use that row's own icon key. Function addresses are larp's table for this build.
 use crate::game::*;
-use crate::{log, probe};
+use crate::{log, probe, verbose, verbose_enabled};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -71,7 +71,7 @@ unsafe fn tls_ready(image: usize) {
     let block = rq(array + 8 * rd(image + G_TLS_INDEX) as usize);
     if block == 0 || rb(block + 8) == 0 {
         let init: unsafe extern "system" fn() -> usize = std::mem::transmute(image + FN_TLS_INIT);
-        let b = init(); log(&format!("icon: tls_init -> {b:#x} (block was {block:#x})"));
+    let b = init(); verbose(&format!("icon: tls_init -> {b:#x} (block was {block:#x})"));
     }
 }
 
@@ -113,7 +113,7 @@ const SPARE: usize = 256;
 /// The title wrote into the spare part of a buffer (past `used` bytes, all zeros before): logged once per call site.
 fn spare_used(what: &str, buf: &[u8], used: usize) {
     if let Some(i) = buf[used..].iter().position(|&b| b != 0) {
-        log(&format!("icon: {what} has bytes written past its first {used} (at +{:#x}); kept inside the spare room", used + i));
+        verbose(&format!("icon: {what} has bytes written past its first {used} (at +{:#x}); kept inside the spare room", used + i));
     }
 }
 
@@ -183,7 +183,7 @@ unsafe fn art(image: usize) {
     a.at = Some(Instant::now());
     let Some((hash, px)) = want else {
         a.shown = None;
-        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the Spotify icon again"); }
+        if TEX.swap(icon, Ordering::SeqCst) != icon { verbose("icon: no cover: the Spotify icon again"); }
         return;
     };
     a.uses += 1;
@@ -194,7 +194,7 @@ unsafe fn art(image: usize) {
         let t = c.tex;
         a.shown = Some(hash);
         TEX.store(t, Ordering::SeqCst);
-        log(&format!("icon: cover -> texture {t:#x} (kept)"));
+        verbose(&format!("icon: cover -> texture {t:#x} (kept)"));
         return;
     }
     let shown = TEX.load(Ordering::SeqCst);
@@ -222,7 +222,7 @@ unsafe fn art(image: usize) {
     *c = Cover { hash, buf: c.buf, tex: t, used: now };
     a.shown = Some(hash);
     TEX.store(t, Ordering::SeqCst);
-    log(&format!("icon: cover -> texture {t:#x} (buffer {slot})"));
+        verbose(&format!("icon: cover -> texture {t:#x} (buffer {slot})"));
 }
 
 /// The game let go of the texture we put in the donor slot: it released the slot (loading a save from the pause
@@ -277,7 +277,7 @@ pub unsafe fn keep(image: usize) {
     let e = SLOT_ENTRY.load(Ordering::SeqCst);
     if let Some(why) = let_go(e, entry, ICON_TEX.load(Ordering::SeqCst)) {
         forget_textures();
-        log(&format!("icon: {why}; a new texture goes in once the icon is loaded again"));
+        verbose(&format!("icon: {why}; a new texture goes in once the icon is loaded again"));
         return;
     }
     let Some((ne, cur)) = entry else { return };
@@ -296,10 +296,10 @@ pub unsafe fn keep(image: usize) {
         // Publish the base by itself first. A cover already queued during startup must not be created and cached
         // in the same tick as the initial texture/slot setup (the first cover could otherwise stay blank forever).
         if let Ok(mut a) = ART.lock() { a.at = Some(Instant::now()); }
-        log(&format!("icon: wheel loaded; texture {t:#x} created over pixels {buf:#x}"));
+        verbose(&format!("icon: wheel loaded; texture {t:#x} created over pixels {buf:#x}"));
         // the first texture only: one made after a world reload is laid out the same
         static DUMPED: std::sync::Once = std::sync::Once::new();
-        DUMPED.call_once(|| probe::dump(image, t, 0x70, "icon: texture"));
+        if verbose_enabled() { DUMPED.call_once(|| probe::dump(image, t, 0x70, "icon: texture")); }
     }
     art(image);
     let content = TEX.load(Ordering::SeqCst);
@@ -310,19 +310,19 @@ pub unsafe fn keep(image: usize) {
         let now = steer_view(rq(t + 0x28), left, record);
         VIEW_RECORD.store(now, Ordering::SeqCst);
         if now == 0 { log("icon: our texture's view changed under us; not writing to it again"); }
-        else if now != left { log(&format!("icon: live view -> descriptor {record:#x} (content {content:#x})")); }
+        else if now != left { verbose(&format!("icon: live view -> descriptor {record:#x} (content {content:#x})")); }
     }
     if e == 0 {
         // the game's own texture (vi_icon_remove puts it back); not one of ours
         if !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
         SLOT_ENTRY.store(ne, Ordering::SeqCst);
         wq(ne, t);
-        log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}"));
+    verbose(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}"));
         // The wheel may have resolved the row's icon key while the slot still held the game's texture and keep the
         // descriptor it found (vi_radio.log showed the swap, but the wheel kept the old picture). Tell the radio UI
         // that the list changed again: it resolves the unchanged key once more, this time to our texture.
         let r = radio_object(image);
-        if r != 0 { set_changed(r); log("icon: radio UI refreshed for the new icon"); }
+        if r != 0 { set_changed(r); verbose("icon: radio UI refreshed for the new icon"); }
     }
 }
 
@@ -345,11 +345,11 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     if !crate::build_ok() { return 1; }
     let image = match crate::find_image() { Some((b, _)) => b, None => return 1 };
     let r = radio_object(image); if r == 0 { return 2; }
-    if ICON_BUF.load(Ordering::SeqCst) != 0 { log("icon: already installed or waiting for the wheel"); return 0; }
+    if ICON_BUF.load(Ordering::SeqCst) != 0 { verbose("icon: already installed or waiting for the wheel"); return 0; }
     let path = crate::our_dir().join("icon_rgba.bin");
     let data = match load_pixels(&path) { Ok(data) => data, Err(e) => { log(&format!("icon: {e}")); return 3; } };
     use sha2::{Digest, Sha256};
-    log(&format!("icon: {} pixels SHA-256 {:x}", if path.is_file() { "override/fallback" } else { "built-in" }, Sha256::digest(&data)));
+    verbose(&format!("icon: {} pixels SHA-256 {:x}", if path.is_file() { "override/fallback" } else { "built-in" }, Sha256::digest(&data)));
     // the title's thread-local block, as larp makes it before calling title code from its own threads
     tls_ready(image);
     // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
@@ -363,9 +363,9 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     desc[..DESC.len()].copy_from_slice(&DESC);
     let to_d3d: unsafe extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_D3D_DESC);
     to_d3d(d3d.as_mut_ptr() as u64, desc.as_mut_ptr() as u64, BIND, 1);
-    log(&format!("icon: d3d desc {:x?}", &d3d[..16]));
+    verbose(&format!("icon: d3d desc {:x?}", &d3d[..16]));
     if let Some(i) = d3d[16..].iter().position(|&w| w != 0) {
-        log(&format!("icon: d3d desc has words written past its first 16 (word {}); kept inside the spare room", 16 + i));
+        verbose(&format!("icon: d3d desc has words written past its first 16 (word {}); kept inside the spare room", 16 + i));
     }
     spare_used("desc (d3d)", &desc, DESC.len());
     if d3d[11] != 0x100 { log("icon: layout word is not 0x100 (linear); not creating"); return 9; }
@@ -376,10 +376,10 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     if key == 0 { log("icon: no donor icon key (patch_ui has not run)"); return 8; }
     if rq(row + 8) != key as usize { OLD_ROW_ICON.store(rq(row + 8), Ordering::SeqCst); }
     wq(row + 8, key as usize); set_changed(r);
-    log(&format!("icon: row {row:#x} icon key -> {key:#x} (donor row)"));
+    verbose(&format!("icon: row {row:#x} icon key -> {key:#x} (donor row)"));
     // the slot: now if the donor icon is already loaded (a reload mid-game), else as soon as it is
     keep(image);
-    if SLOT_ENTRY.load(Ordering::SeqCst) == 0 { log("icon: donor icon not loaded yet; creating and swapping in ours once the wheel shows it"); }
+    if SLOT_ENTRY.load(Ordering::SeqCst) == 0 { verbose("icon: donor icon not loaded yet; creating and swapping in ours once the wheel shows it"); }
     0
 }
 

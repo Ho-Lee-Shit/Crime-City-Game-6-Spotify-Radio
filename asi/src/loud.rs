@@ -13,7 +13,7 @@
 //! (vi_radio.toml): `normalize_local_files = false` leaves them alone; `local_files_lufs` is the target (-14; Spotify's
 //! "Loud" is -11, "Quiet" -19). With Spotify's own normalization off (audio.normalize_v2=false in its prefs) nothing is
 //! normalized, so local files are left alone too.
-use crate::log;
+use crate::{log, verbose};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -256,15 +256,15 @@ impl Loud {
         let kept = std::fs::read_to_string(&path).map(|t| parse(&t)).unwrap_or_default();
         let mut on = on;
         if !on {
-            log("loud: normalize_local_files = false: local files play as Spotify gives them");
+            verbose("loud: normalize_local_files = false: local files play as Spotify gives them");
         } else {
             let prefs = spotify_prefs().unwrap_or_default();
             if prefs.lines().any(|l| l.trim() == "audio.normalize_v2=false") {
                 on = false;
-                log("loud: Spotify's loudness normalization is off: local files are left as they are too");
+                verbose("loud: Spotify's loudness normalization is off: local files are left as they are too");
             } else {
                 let level = prefs.lines().find_map(|l| l.trim().strip_prefix("audio.loudness.environment=")).unwrap_or("not set");
-                log(&format!("loud: local files go to {target:.1} LUFS ({} measured before, {} from their files; Spotify's \
+                verbose(&format!("loud: local files go to {target:.1} LUFS ({} measured before, {} from their files; Spotify's \
                     volume level setting: {level})", kept.len(), kept.values().filter(|k| k.file).count()));
             }
         }
@@ -292,7 +292,7 @@ impl Loud {
             retarget(&mut st);
         }
         if local == Some(true) {
-            log(&match (self.on, kept) {
+            verbose(&match (self.on, kept) {
                 (false, _) => format!("loud: {title}: a local file (left as it is)"),
                 (true, Some(k)) => format!("loud: {title}: a local file, {:.1} LUFS ({}): {start:+.1} dB", k.lufs,
                     if k.file { "measured from its file" } else { "measured when it last played" }),
@@ -314,7 +314,7 @@ impl Loud {
         };
         let Some((lufs, secs)) = res else { return };
         if secs >= LOG_S {
-            log(&format!("loud: {}: {lufs:.1} LUFS over {secs:.0} s ({})", self.title, if local { "local file" } else { "streamed" }));
+            verbose(&format!("loud: {}: {lufs:.1} LUFS over {secs:.0} s ({})", self.title, if local { "local file" } else { "streamed" }));
         }
         // a file measurement (the whole song) is never replaced by one made while it played
         let better = self.kept.get(&self.cur).map_or(self.kept.len() < KEEP_MAX, |k| !k.file && secs >= k.secs);
@@ -348,7 +348,7 @@ impl Loud {
             if key == self.cur && self.known == Some(true) {
                 let gain = (self.target - lufs).clamp(MAX_CUT, 0.0);
                 { let mut st = state(); st.start_db = gain as f32; st.kept = true; retarget(&mut st); }
-                if self.on { log(&format!("loud: {}: measured from its file: {lufs:.1} LUFS: {gain:+.1} dB", self.title)); }
+                if self.on { verbose(&format!("loud: {}: measured from its file: {lufs:.1} LUFS: {gain:+.1} dB", self.title)); }
             }
         }
         self.save();

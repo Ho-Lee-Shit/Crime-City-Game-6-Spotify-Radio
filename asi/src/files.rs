@@ -9,7 +9,7 @@
 //! `09 <len> album` (UTF-8, LEB128 lengths), a field starting with 0x10, a few numbers, `2c 01 <len> path`, the file's
 //! size and time. Read by pattern rather than position: each path, and the three strings ending at a 0x10 just before
 //! it; a record that doesn't fit is skipped (that song is measured while it plays).
-use crate::log;
+use crate::{log, verbose};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::Ordering;
@@ -190,7 +190,7 @@ fn scan(known: &mut HashSet<String>) {
     if quit() { return; }
     let mut ix = Index::read();
     let mut todo: VecDeque<String> = ix.order.iter().filter(|k| !known.contains(*k)).cloned().collect();
-    log(&format!("files: Spotify's local file index: {} songs, {} to measure", ix.order.len(), todo.len()));
+    verbose(&format!("files: Spotify's local file index: {} songs, {} to measure", ix.order.len(), todo.len()));
     let (mut failed, mut asked) = (HashSet::new(), HashSet::new());
     // requested songs not in the index: (index reads they were missing from, the last read counted)
     let (mut reads, mut missing) = (0u32, HashMap::<String, (u32, u32)>::new());
@@ -220,7 +220,7 @@ fn scan(known: &mut HashSet<String>) {
         let Some(key) = todo.pop_front() else {
             if summary_due {
                 summary_due = false;
-                log(&format!("files: {ok} local files measured in {:.0} s{}", since.elapsed().as_secs_f64(),
+        verbose(&format!("files: {ok} local files measured in {:.0} s{}", since.elapsed().as_secs_f64(),
                     if bad > 0 { format!(", {bad} could not be read (measured while they play instead)") } else { String::new() }));
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -234,7 +234,7 @@ fn scan(known: &mut HashSet<String>) {
             Ok((lufs, secs)) => {
                 ok += 1;
                 if asked.contains(&key) {
-                    log(&format!("files: {} (playing now) measured from its file: {lufs:.1} LUFS ({} ms)",
+            verbose(&format!("files: {} (playing now) measured from its file: {lufs:.1} LUFS ({} ms)",
                         key.split('\t').next().unwrap_or(""), t.elapsed().as_millis()));
                 }
                 known.insert(key.clone());

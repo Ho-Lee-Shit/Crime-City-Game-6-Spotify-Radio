@@ -23,7 +23,7 @@
 //! set Spotify's session volume to V_LOW and capture x 1/V_LOW. The original volume is saved to a file next to the DLL
 //! until restored, so a crash leaves it to the next start to put back.
 use crate::game::*;
-use crate::log;
+use crate::{log, verbose};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -489,7 +489,7 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     // setup.rs zeroes the asset's +0x18..+0x40, and 0 is not "none"
     let asset = rq(clone + ST_ASSET);
     if asset != 0 && rd(asset + AS_EFFECT) != 0xffff_ffff {
-        log(&format!("inject: clone asset effect {:#x} -> none", rd(asset + AS_EFFECT)));
+    verbose(&format!("inject: clone asset effect {:#x} -> none", rd(asset + AS_EFFECT)));
         core::ptr::write_unaligned((asset + AS_EFFECT) as *mut u32, 0xffff_ffff);
     }
     IMAGE.store(image, Ordering::SeqCst);
@@ -500,7 +500,7 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     // the carrier: let our station's music stream be created (we overwrite everything it plays)
     crate::silence::set_pass(true);
     let when = if sid == 0xffff { " (none yet: the game gives one when the station first plays)" } else { "" };
-    log(&format!("inject: wave player hook in (vtable image+{VT_WAVE_PLAYER:#x}), station sound id {sid:#x}{when}, guard passes the clone's streams"));
+    verbose(&format!("inject: wave player hook in (vtable image+{VT_WAVE_PLAYER:#x}), station sound id {sid:#x}{when}, guard passes the clone's streams"));
     Ok(())
 }
 
@@ -525,7 +525,7 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
     if p.is_null() { return 1; }
     let g = (*p as f32 / 1000.0).clamp(0.0, 8.0);
     GAIN.store(g.to_bits(), Ordering::SeqCst);
-    log(&format!("inject: gain {g:.3}"));
+        verbose(&format!("inject: gain {g:.3}"));
     0
 }
 
@@ -623,7 +623,7 @@ impl SpotifyVolume {
         } else if grace && self.saved.is_some() {
             self.restore_due = None; // nothing to do: no wave player of ours runs, the ring just keeps the latest audio
         } else {
-            if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off"); }
+    if FEED.swap(false, Ordering::SeqCst) { verbose("inject: feeding off"); }
             if self.saved.is_some() {
                 // after the link paused Spotify, so its full-volume tail is not heard
                 let due = *self.restore_due.get_or_insert_with(|| Instant::now() + Duration::from_millis(600));
@@ -663,12 +663,12 @@ impl SpotifyVolume {
         if changed {
             let hold = if playing { HOLD } else { HOLD_PAUSED };
             HOLD_UNTIL.store((crate::beat::now_s() + hold.as_secs_f64()).to_bits(), Ordering::SeqCst);
-            log(&format!("inject: Spotify lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0)));
+    verbose(&format!("inject: Spotify lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0)));
             VOL_EVENT.store(1, Ordering::Relaxed);
             VOL_GEN.fetch_add(1, Ordering::Relaxed);
         }
         COMP.store((1.0 / V_LOW).to_bits(), Ordering::SeqCst);
-        if !FEED.swap(true, Ordering::SeqCst) { log("inject: feeding on"); }
+        if !FEED.swap(true, Ordering::SeqCst) { verbose("inject: feeding on"); }
     }
 
     fn restore_now(&mut self) {
@@ -884,7 +884,7 @@ fn spawn_guard() {
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
     // out of the game's job object if it has one (a kill-on-close job would end the guard with the game)
     match spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(CREATE_NO_WINDOW)) {
-        Ok(c) => log(&format!("inject: exit guard started (pid {})", c.id())),
+        Ok(c) => verbose(&format!("inject: exit guard started (pid {})", c.id())),
         Err(e) => { log(&format!("inject: exit guard could not start: {e}")); GUARD_SPAWNED.store(false, Ordering::SeqCst); }
     }
 }

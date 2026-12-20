@@ -17,7 +17,7 @@
 //! Unload: tools/inject.py calls vi_link_stop first, which waits until the thread has fully exited; DLL code must not
 //! be running on any thread when FreeLibrary unmaps it.
 use crate::game::*;
-use crate::{log, songs};
+use crate::{log, songs, verbose};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -44,7 +44,7 @@ pub fn start() {
     if t.is_some() { return; }
     STOP.store(false, Ordering::SeqCst);
     match std::thread::Builder::new().name("vi_radio link".into()).spawn(run) {
-        Ok(h) => { *t = Some(h); log("link: thread started"); }
+        Ok(h) => { *t = Some(h); verbose("link: thread started"); }
         Err(e) => log(&format!("link: thread spawn failed: {e}")),
     }
 }
@@ -164,7 +164,7 @@ fn run() {
          toml_num(&toml, "car_treble_db").unwrap_or(2.0).clamp(-12.0, 12.0))
     } else { (0.0, 0.0, 0.0) };
     crate::car_audio::set(gain as f32, bass as f32, treble as f32);
-    log(&format!("audio: car compensation {}: gain {:+.1} dB, bass shelf {:+.1} dB @ {:.0} Hz (bass-only limiter after it), treble shelf {:+.1} dB @ {:.0} Hz",
+    verbose(&format!("audio: car compensation {}: gain {:+.1} dB, bass shelf {:+.1} dB @ {:.0} Hz (bass-only limiter after it), treble shelf {:+.1} dB @ {:.0} Hz",
         if car { "on" } else { "off" }, gain, bass, crate::car_audio::BASS_HZ, treble, crate::car_audio::TREBLE_HZ));
     let mut l = Link { vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
@@ -176,11 +176,11 @@ fn run() {
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
     if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
-    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
-    if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { verbose("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
+    if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { verbose("link: controller_skip = false: no skipping from the controller"); }
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
-    log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
+    verbose(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
         else { "link: only the player's own radio plays Spotify, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
@@ -188,8 +188,8 @@ fn run() {
             if s != l.last_err { log(&format!("link: media session error: {s}")); l.last_err = s; }
             l.mgr = None; // ask for the manager again
         }
-        // issue #11's diagnostics: after the tick, so a slow look into Spotify never holds up its controls
-        l.diag.tick(&mut l.artists);
+        // issue #11's diagnostics: only worth the Spotify lookups when verbose_log asks for them
+        if crate::verbose_enabled() { l.diag.tick(&mut l.artists); }
         // next full tick in 0.25 s (a new song is seen within that), or at once when the player tunes to / away from our
         // station, when a new song's artists are due to be asked for again, or when its cover is due to be read
         for _ in 0..5 {
@@ -354,24 +354,24 @@ impl Link {
         self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
         let early = songs::EARLY.load(Ordering::Relaxed);
         if early != self.last_early {
-            log(&format!("songs: {} retune frame(s) given our text (emitter state {}), {early} in all",
+            verbose(&format!("songs: {} retune frame(s) given our text (emitter state {}), {early} in all",
                 early.wrapping_sub(self.last_early), songs::EARLY_STATE.load(Ordering::Relaxed)));
             self.last_early = early;
         }
         let sid = crate::inject::sound_id();
         if sid != self.last_sid {
-            if sid <= 0xffff && self.last_sid <= 0xffff { log(&format!("inject: station sound id {:#x} -> {sid:#x}", self.last_sid)); }
+            if sid <= 0xffff && self.last_sid <= 0xffff { verbose(&format!("inject: station sound id {:#x} -> {sid:#x}", self.last_sid)); }
             self.last_sid = sid;
         }
         let cdb = crate::inject::carrier_db();
         if crate::inject::feeding() && !cdb.is_nan() && cdb.to_bits() != self.last_carrier {
             self.last_carrier = cdb.to_bits();
-            log(&format!("inject: carrier song headroom {cdb:+.2} dB, our audio raised by it"));
+            verbose(&format!("inject: carrier song headroom {cdb:+.2} dB, our audio raised by it"));
         }
         if let Some(s) = crate::inject::take_overlap() { log(&format!("inject: {s}")); }
         if crate::inject::feeding() && self.last_stats.elapsed() >= Duration::from_secs(30) {
             self.last_stats = Instant::now();
-            log(&format!("inject: {}", crate::inject::stats()));
+            verbose(&format!("inject: {}", crate::inject::stats()));
         }
         if self.mgr.is_none() {
             if Instant::now() < self.next_mgr_try { return Ok(()); }
@@ -514,7 +514,7 @@ impl Link {
                     Some(wait) => if Instant::now() >= self.next_read {
                         self.next_read = Instant::now() + wait;
                         if let Some(a) = self.artists.read(&title, &artist, &album) {
-                            if age >= READ_FAST_FOR { log(&format!("link: all artists of {title} found after {} s", age.as_secs())); }
+            if age >= READ_FAST_FOR { verbose(&format!("link: all artists of {title} found after {} s", age.as_secs())); }
                             self.all = Some(a);
                             self.read_since = None;
                         }
@@ -646,7 +646,7 @@ pub fn split_features(title: &str) -> (String, Vec<String>) {
 }
 
 /// `key = true` / `key = false` (any spacing and case, `#` comments) in vi_radio.toml; None = not set.
-fn toml_bool(toml: &str, key: &str) -> Option<bool> {
+pub(crate) fn toml_bool(toml: &str, key: &str) -> Option<bool> {
     match toml_value(toml, key)?.as_str() { "true" => Some(true), "false" => Some(false), _ => None }
 }
 
@@ -697,6 +697,8 @@ mod tests {
         assert_eq!(toml_bool("pause_on_start = maybe", "pause_on_start"), None);
         assert_eq!(toml_bool("pause_on_start_x = false", "pause_on_start"), None);
         assert_eq!(toml_bool("pause_on_start = true\npause_on_start = false", "pause_on_start"), Some(false));
+        assert_eq!(toml_bool("verbose_log = true", "verbose_log"), Some(true));
+        assert_eq!(toml_bool("verbose_log = false", "verbose_log"), Some(false));
     }
     #[test]
     fn features() {

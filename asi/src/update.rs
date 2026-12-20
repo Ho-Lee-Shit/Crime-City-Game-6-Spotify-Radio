@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::log;
+use crate::{log, verbose};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const API_HOST: &str = "api.github.com";
@@ -346,12 +346,12 @@ fn check_now(dir: &Path, me: &Path, interactive: bool) {
     let (m, bad) = Modes::parse(&std::fs::read_to_string(dir.join("vi_radio.toml")).unwrap_or_default());
     for b in bad { log(&format!("update: `{b}` in vi_radio.toml is not on, ask or off; the default is used")); }
     if m.stable == Mode::Off {
-        log("update: auto_update = off in vi_radio.toml; not checking");
+        verbose("update: auto_update = off in vi_radio.toml; not checking");
         return;
     }
     let st = State::load(dir);
     match check(dir, me, VERSION, st.skip.as_deref(), m, interactive) {
-        Ok(msg) => log(&format!("update: {msg}")),
+        Ok(msg) => verbose(&format!("update: {msg}")),
         Err(e) => log(&format!("update: check failed ({e}); this version keeps running")),
     }
 }
