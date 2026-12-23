@@ -1,0 +1,17 @@
+# build output
+target/
+# the ready-to-install package goes to GitHub Releases, not into the repository
+installer/
+package/
+*.asi
+*.dll
+*.pdb
+# never publish personal files
+refresh_token.txt
+token.txt
+client_id.txt
+smtc_session.txt
+covers/
+fonts/
+*.ttf
+*.log

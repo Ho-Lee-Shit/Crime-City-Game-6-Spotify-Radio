@@ -1,0 +1,1674 @@
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index c75ef1a..198b321 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -79,6 +79,7 @@ if(WIN32)
+         src/dx12_hook_discovery.cpp
+         src/dx12_imgui_overlay.cpp
+         src/dx12_overlay_host.cpp
++        src/phone_glass.cpp
+         src/vtable_hook.cpp
+     )
+     add_library(vise::dx12_overlay ALIAS vise_dx12_overlay)
+diff --git a/core/include/vise/dx12_imgui_overlay.hpp b/core/include/vise/dx12_imgui_overlay.hpp
+index df439a5..2244553 100644
+--- a/core/include/vise/dx12_imgui_overlay.hpp
++++ b/core/include/vise/dx12_imgui_overlay.hpp
+@@ -32,6 +32,8 @@
+ #include <wrl/client.h>
+ 
+ struct ImGuiContext;
++struct ImDrawList;
++struct ImDrawCmd;
+ struct ImFont;
+ struct ImGui_ImplDX12_InitInfo;
+ 
+@@ -94,6 +96,10 @@ struct ViseUiDrawBridge {
+     void (VISE_CALL* draw_rect_outline)(void* ctx, float x, float y, float w, float h,
+                                         float r, float g, float b, float a,
+                                         float rounding, float thickness) = nullptr;
++    // Phone glass (local addition): draw on the in-game phone's screen texture.
++    int (VISE_CALL* glass_begin)(void* ctx, float* out_w, float* out_h) = nullptr;
++    void (VISE_CALL* glass_end)(void* ctx) = nullptr;
++    int (VISE_CALL* glass_control)(void* ctx, int op, int value, char* out, std::size_t out_len) = nullptr;
+ };
+ 
+ // Returns a populated Dear ImGui-backed ViseUiDrawBridge (safe no-op if
+@@ -258,6 +264,12 @@ public:
+     void draw_rect_outline(float x, float y, float w, float h,
+                            float r, float g, float b, float a,
+                            float rounding, float thickness) noexcept;
++    // Phone glass (local addition).
++    bool glass_begin(float* out_w, float* out_h) noexcept;
++    void glass_end() noexcept;
++    int glass_control(int op, int value, char* out, std::size_t out_len) noexcept;
++    // The draw list script drawing goes to: the phone glass between glass_begin/end.
++    ImDrawList* target_draw_list() noexcept;
+ 
+ private:
+     struct FrameSlot {
+@@ -468,6 +480,23 @@ private:
+     bool fonts_dirty_ = false;
+     bool imgui_in_frame_ = false;
+     float ui_scale_ = 1.0f;
++    // Phone glass (local addition): a draw list rendered into our own texture, which
++    // vise::glass makes the title show on the phone's screen.
++    void glass_frame_start() noexcept;
++    bool ensure_glass_texture(uint32_t width, uint32_t height) noexcept;
++    static void glass_begin_callback(const ImDrawList* list, const ImDrawCmd* cmd);
++    static void glass_end_callback(const ImDrawList* list, const ImDrawCmd* cmd);
++    ImDrawList* glass_list_ = nullptr;
++    bool glass_redirect_ = false;
++    bool glass_used_ = false;
++    int glass_clip_depth_ = 0;
++    uint64_t glass_last_ms_ = 0u;
++    uint32_t glass_w_ = 0u;
++    uint32_t glass_h_ = 0u;
++    Microsoft::WRL::ComPtr<ID3D12Resource> glass_texture_;
++    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> glass_rtv_heap_;
++    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> glass_retired_;
++    D3D12_CPU_DESCRIPTOR_HANDLE glass_backbuffer_rtv_{};
+     int font_push_depth_ = 0;
+     int clip_push_depth_ = 0;
+ 
+diff --git a/core/include/vise/game_ui.hpp b/core/include/vise/game_ui.hpp
+index 8bcb2da..f214174 100644
+--- a/core/include/vise/game_ui.hpp
++++ b/core/include/vise/game_ui.hpp
+@@ -577,6 +577,12 @@ typedef struct vise_gameui_api_v1 {
+         const vise_gameui_map_sprite_v1* sprite,
+         uint32_t* out_sprite);
+     vise_status_t (VISE_CALL* map_sprite_remove)(void* ctx, uint32_t sprite);
++    /* Local addition (phone glass): turn the phone home screen's own input
++     * handling (_enableInputs) off while a mod app takes the phone, and on again. */
++    vise_status_t (VISE_CALL* phone_set_inputs)(void* ctx, int32_t enabled);
++    /* Local addition: count of the home's focus events; it moves when the home
++     * takes the focus back from an app page. */
++    vise_status_t (VISE_CALL* phone_focus_seq)(void* ctx, uint32_t* out_seq);
+ } vise_gameui_api_v1;
+ 
+ #ifdef __cplusplus
+diff --git a/core/include/vise/game_ui_runtime.hpp b/core/include/vise/game_ui_runtime.hpp
+index 8b9bcb6..7f2a301 100644
+--- a/core/include/vise/game_ui_runtime.hpp
++++ b/core/include/vise/game_ui_runtime.hpp
+@@ -377,6 +377,13 @@ struct GameUiRuntime {
+     std::atomic<bool> phone_events_ready{false};
+     std::atomic<bool> phone_disabled{false};
+     std::atomic<uint64_t> phone_home{0u};
++    // Local addition (phone glass): a mod app is shown over the home screen, so the
++    // home's focus, launch and back events are ignored by the phone script.
++    std::atomic<bool> phone_modal{false};
++    // Local addition: counts the home's focus events. The home sends one when it
++    // takes the focus back from an app page, so a mod drawn over a stock page
++    // (clone tile) learns that the page has closed, whatever input closed it.
++    std::atomic<uint32_t> phone_focus_seq{0};
+     std::atomic<uint64_t> phone_contacts_obj{0u};
+     std::atomic<uint64_t> phone_call_screen{0u}; // UiCallScreen object + 8 (VM field base)
+     std::atomic<uint64_t> phone_wallpaper{0u};
+diff --git a/core/src/core_dll.cpp b/core/src/core_dll.cpp
+index 4a48dfc..6e848fb 100644
+--- a/core/src/core_dll.cpp
++++ b/core/src/core_dll.cpp
+@@ -5358,6 +5358,9 @@ private:
+                     luau_ui_bridge.push_clip_rect = imgui_bridge.push_clip_rect;
+                     luau_ui_bridge.pop_clip_rect = imgui_bridge.pop_clip_rect;
+                     luau_ui_bridge.draw_rect_outline = imgui_bridge.draw_rect_outline;
++                    luau_ui_bridge.glass_begin = imgui_bridge.glass_begin;
++                    luau_ui_bridge.glass_end = imgui_bridge.glass_end;
++                    luau_ui_bridge.glass_control = imgui_bridge.glass_control;
+                     if (luau_set_ui_bridge(&luau_ui_bridge) == VISE_OK) {
+                         luau_ui_bound = true;
+                         log(VISE_LOG_INFO, "Luau custom UI/HUD bridge bound to DX12 ImGui overlay");
+@@ -5818,6 +5821,183 @@ VISE_CORE_API int VISE_CALL vise_core_get_native_tracer_bridge(void* out, uint32
+     return 1;
+ }
+ 
++// Local addition (2026-12-15): keeps keys from the game while a script's page
++// owns them. VODKA reads the keyboard with GetAsyncKeyState (not window
++// messages), so its import of it in the main module is pointed at a filter.
++// Mode 1 hides Backspace and Escape (and B on XInput pads, read by VODKA
++// through its XInputGetState import); mode 2 also hides the typing keys. A
++// key or button hidden while held stays hidden until let go, so the game never
++// sees half of a press. Scripts read keys and pads through their own pointers
++// and still see them.
++namespace {
++using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
++using XInputGetStateFn = DWORD(WINAPI*)(DWORD, void*);
++std::atomic<GetAsyncKeyStateFn> g_gaks_original{nullptr};
++std::atomic<XInputGetStateFn> g_xgs_original{nullptr};
++std::atomic<uint32_t> g_pad_b_hidden{0u}; // a bit per XInput slot
++constexpr WORD xinput_button_b = 0x2000u;
++std::atomic<uint32_t> g_game_key_mode{0u};
++std::array<std::atomic<uint64_t>, 4> g_game_key_hidden{};
++std::mutex g_gaks_install_mutex;
++int g_gaks_install_state = 0; // 0 not tried, 1 installed, -1 failed
++
++bool game_key_hidden_by_mode(int vk, uint32_t mode) noexcept
++{
++    if (mode == 0u)
++        return false;
++    if (vk == VK_BACK || vk == VK_ESCAPE)
++        return true;
++    if (mode < 2u)
++        return false;
++    return (vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
++           (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) || vk == VK_SPACE || vk == VK_RETURN ||
++           vk == VK_DELETE || (vk >= VK_OEM_1 && vk <= VK_OEM_3) ||
++           (vk >= VK_OEM_4 && vk <= VK_OEM_8) || vk == VK_OEM_102;
++}
++
++SHORT WINAPI game_get_async_key_state(int vk)
++{
++    const auto original = g_gaks_original.load(std::memory_order_acquire);
++    const SHORT real = original ? original(vk) : static_cast<SHORT>(0);
++    if (vk < 0 || vk > 255)
++        return real;
++    auto& word = g_game_key_hidden[static_cast<std::size_t>(vk) >> 6];
++    const uint64_t bit = uint64_t{1} << (static_cast<unsigned>(vk) & 63u);
++    const bool down = real < 0;
++    if (game_key_hidden_by_mode(vk, g_game_key_mode.load(std::memory_order_acquire))) {
++        if (down)
++            word.fetch_or(bit, std::memory_order_acq_rel);
++        else
++            word.fetch_and(~bit, std::memory_order_acq_rel);
++        return 0;
++    }
++    if ((word.load(std::memory_order_acquire) & bit) != 0u) {
++        if (down)
++            return 0;
++        word.fetch_and(~bit, std::memory_order_acq_rel);
++    }
++    return real;
++}
++
++DWORD WINAPI game_xinput_get_state(DWORD slot, void* state)
++{
++    const auto original = g_xgs_original.load(std::memory_order_acquire);
++    const DWORD result = original ? original(slot, state) : ERROR_DEVICE_NOT_CONNECTED;
++    if (result != ERROR_SUCCESS || !state || slot >= 4u)
++        return result;
++    // XINPUT_STATE: DWORD dwPacketNumber, then XINPUT_GAMEPAD whose first field is wButtons.
++    WORD buttons = 0u;
++    std::memcpy(&buttons, static_cast<std::uint8_t*>(state) + 4, sizeof(buttons));
++    const uint32_t bit = 1u << slot;
++    const bool down = (buttons & xinput_button_b) != 0u;
++    bool hide = false;
++    if (g_game_key_mode.load(std::memory_order_acquire) != 0u) {
++        hide = true;
++        if (down)
++            g_pad_b_hidden.fetch_or(bit, std::memory_order_acq_rel);
++        else
++            g_pad_b_hidden.fetch_and(~bit, std::memory_order_acq_rel);
++    } else if ((g_pad_b_hidden.load(std::memory_order_acquire) & bit) != 0u) {
++        if (down)
++            hide = true;
++        else
++            g_pad_b_hidden.fetch_and(~bit, std::memory_order_acq_rel);
++    }
++    if (hide && down) {
++        buttons = static_cast<WORD>(buttons & ~xinput_button_b);
++        std::memcpy(static_cast<std::uint8_t*>(state) + 4, &buttons, sizeof(buttons));
++    }
++    return result;
++}
++
++// Points every `function` slot of the main module's `dll` imports at `detour`;
++// the first slot's old value goes to `original`. Returns how many slots changed.
++int patch_main_module_import(const char* dll, const char* function, void* detour,
++                             std::atomic<void*>& original) noexcept
++{
++    auto* const base = reinterpret_cast<std::uint8_t*>(::GetModuleHandleW(nullptr));
++    if (!base)
++        return 0;
++    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
++        return 0;
++    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE)
++        return 0;
++    const std::uint32_t image_size = nt->OptionalHeader.SizeOfImage;
++    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
++    if (dir.VirtualAddress == 0u || dir.VirtualAddress >= image_size)
++        return 0;
++    int patched = 0;
++    for (auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
++         desc->Name != 0u && desc->Name < image_size && desc->FirstThunk != 0u &&
++         desc->FirstThunk < image_size && desc->OriginalFirstThunk < image_size;
++         ++desc) {
++        if (_stricmp(reinterpret_cast<const char*>(base + desc->Name), dll) != 0 ||
++            desc->OriginalFirstThunk == 0u)
++            continue;
++        const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk);
++        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
++        for (; names->u1.AddressOfData != 0u; ++names, ++slots) {
++            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal) || names->u1.AddressOfData >= image_size)
++                continue;
++            const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
++            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), function) != 0)
++                continue;
++            void* const current = reinterpret_cast<void*>(static_cast<uintptr_t>(slots->u1.Function));
++            if (current == detour)
++                continue;
++            if (!original.load(std::memory_order_acquire))
++                original.store(current, std::memory_order_release);
++            DWORD old_protect = 0;
++            if (!::VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), PAGE_READWRITE, &old_protect))
++                continue;
++            ::InterlockedExchangePointer(reinterpret_cast<void**>(&slots->u1.Function), detour);
++            DWORD ignored = 0;
++            (void)::VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), old_protect, &ignored);
++            ++patched;
++        }
++    }
++    return patched;
++}
++} // namespace
++
++// 0 lets every key through, 1 hides Backspace/Escape, 2 also the typing keys.
++// Returns 1 when the filter is in place (or mode is 0), 0 when it could not be.
++VISE_CORE_API int VISE_CALL vise_core_set_game_key_block(int mode)
++{
++    const uint32_t m = mode <= 0 ? 0u : (mode == 1 ? 1u : 2u);
++    if (m != 0u) {
++        std::lock_guard<std::mutex> lock(g_gaks_install_mutex);
++        if (g_gaks_install_state == 0) {
++            std::atomic<void*> keys_original{nullptr};
++            const int keys = patch_main_module_import(
++                "user32.dll", "GetAsyncKeyState", reinterpret_cast<void*>(&game_get_async_key_state),
++                keys_original);
++            g_gaks_original.store(reinterpret_cast<GetAsyncKeyStateFn>(keys_original.load()),
++                                  std::memory_order_release);
++            // The pad filter is optional: without it only the keyboard is kept from the game.
++            std::atomic<void*> pad_original{nullptr};
++            const int pads = patch_main_module_import(
++                "xinput1_4.dll", "XInputGetState", reinterpret_cast<void*>(&game_xinput_get_state),
++                pad_original);
++            g_xgs_original.store(reinterpret_cast<XInputGetStateFn>(pad_original.load()),
++                                 std::memory_order_release);
++            g_gaks_install_state = keys > 0 && g_gaks_original.load() ? 1 : -1;
++            char line[160] = {};
++            std::snprintf(line, sizeof(line),
++                          "game key block: GetAsyncKeyState %s, XInputGetState %s",
++                          g_gaks_install_state == 1 ? "filtered" : "import not found",
++                          pads > 0 && g_xgs_original.load() ? "filtered" : "import not found");
++            log_runtime_message(g_gaks_install_state == 1 ? VISE_LOG_INFO : VISE_LOG_WARN, line);
++        }
++        if (g_gaks_install_state != 1)
++            return 0;
++    }
++    g_game_key_mode.store(m, std::memory_order_release);
++    return 1;
++}
++
+ VISE_CORE_API void VISE_CALL vise_core_set_input_capture(int active)
+ {
+ #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+diff --git a/core/src/dx12_imgui_overlay.cpp b/core/src/dx12_imgui_overlay.cpp
+index be5d74c..026d52d 100644
+--- a/core/src/dx12_imgui_overlay.cpp
++++ b/core/src/dx12_imgui_overlay.cpp
+@@ -1,5 +1,6 @@
+ #include <vise/dx12_imgui_overlay.hpp>
+ #include <vise/overlay_asset_validation.hpp>
++#include <vise/phone_glass.hpp>
+ 
+ #ifdef _WIN32
+ 
+@@ -614,7 +615,7 @@ void VISE_CALL bridge_draw_rect(void*, float x, float y, float w, float h,
+ {
+     if (ImGui::GetCurrentContext() == nullptr)
+         return;
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = (g_active_overlay ? g_active_overlay->target_draw_list() : ImGui::GetForegroundDrawList());
+     if (dl == nullptr)
+         return;
+     const ImU32 color = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+@@ -626,7 +627,7 @@ void VISE_CALL bridge_draw_text(void*, float x, float y, const char* text,
+ {
+     if (ImGui::GetCurrentContext() == nullptr || text == nullptr)
+         return;
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = (g_active_overlay ? g_active_overlay->target_draw_list() : ImGui::GetForegroundDrawList());
+     if (dl == nullptr)
+         return;
+     const ImU32 color = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+@@ -638,7 +639,7 @@ void VISE_CALL bridge_draw_line(void*, float x1, float y1, float x2, float y2,
+ {
+     if (ImGui::GetCurrentContext() == nullptr)
+         return;
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = (g_active_overlay ? g_active_overlay->target_draw_list() : ImGui::GetForegroundDrawList());
+     if (dl == nullptr)
+         return;
+     const ImU32 color = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+@@ -773,13 +774,29 @@ void VISE_CALL bridge_draw_rect_outline(void*, float x, float y, float w, float
+         g_active_overlay->draw_rect_outline(x, y, w, h, r, g, b, a, rounding, thickness);
+ }
+ 
++int VISE_CALL bridge_glass_begin(void*, float* out_w, float* out_h)
++{
++    return (g_active_overlay != nullptr && g_active_overlay->glass_begin(out_w, out_h)) ? 1 : 0;
++}
++
++void VISE_CALL bridge_glass_end(void*)
++{
++    if (g_active_overlay != nullptr)
++        g_active_overlay->glass_end();
++}
++
++int VISE_CALL bridge_glass_control(void*, int op, int value, char* out, std::size_t out_len)
++{
++    return g_active_overlay != nullptr ? g_active_overlay->glass_control(op, value, out, out_len) : 0;
++}
++
+ void VISE_CALL public_draw_text(void*, float x, float y, vise_str_view_t text,
+                                 float font_scale, float r, float g, float b, float a,
+                                 int32_t align)
+ {
+     if (ImGui::GetCurrentContext() == nullptr || !text.data || text.len == 0u)
+         return;
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = (g_active_overlay ? g_active_overlay->target_draw_list() : ImGui::GetForegroundDrawList());
+     if (dl == nullptr)
+         return;
+     ImFont* font = ImGui::GetFont();
+@@ -869,6 +886,9 @@ void VISE_CALL bridge_push_clip_rect(void*, float, float, float, float) {}
+ void VISE_CALL bridge_pop_clip_rect(void*) {}
+ void VISE_CALL bridge_draw_rect_outline(void*, float, float, float, float,
+                                         float, float, float, float, float, float) {}
++int VISE_CALL bridge_glass_begin(void*, float*, float*) { return 0; }
++void VISE_CALL bridge_glass_end(void*) {}
++int VISE_CALL bridge_glass_control(void*, int, int, char*, std::size_t) { return 0; }
+ 
+ void VISE_CALL public_draw_text(void*, float, float, vise_str_view_t,
+                                 float, float, float, float, float, int32_t) {}
+@@ -919,6 +939,9 @@ ViseUiDrawBridge make_imgui_ui_draw_bridge() noexcept
+     bridge.push_clip_rect = &bridge_push_clip_rect;
+     bridge.pop_clip_rect = &bridge_pop_clip_rect;
+     bridge.draw_rect_outline = &bridge_draw_rect_outline;
++    bridge.glass_begin = &bridge_glass_begin;
++    bridge.glass_end = &bridge_glass_end;
++    bridge.glass_control = &bridge_glass_control;
+     return bridge;
+ }
+ 
+@@ -1537,7 +1560,7 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
+         command_list_->ResourceBarrier(1u, &barrier);
+     }
+ 
+-    ImDrawList* draw_list = ImGui::GetForegroundDrawList();
++    ImDrawList* draw_list = target_draw_list();
+     if (draw_list == nullptr)
+         return false;
+     draw_list->AddImage(static_cast<ImTextureID>(found->second.gpu.ptr),
+@@ -1686,7 +1709,7 @@ void Dx12ImGuiOverlay::draw_text_ex(float x, float y, const char* text,
+     if (!imgui_in_frame_ || text == nullptr || ImGui::GetCurrentContext() == nullptr ||
+         !are_finite_floats({x, y, r, g, b, a}))
+         return;
+-    ImDrawList* draw_list = ImGui::GetForegroundDrawList();
++    ImDrawList* draw_list = target_draw_list();
+     if (draw_list == nullptr)
+         return;
+     const ImU32 color = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+@@ -1927,7 +1950,7 @@ bool Dx12ImGuiOverlay::draw_canvas(uint32_t canvas_id, float x, float y, float w
+             return false;
+     }
+ 
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = target_draw_list();
+     if (dl == nullptr)
+         return false;
+     const ImU32 tint = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+@@ -2115,22 +2138,34 @@ void Dx12ImGuiOverlay::push_clip_rect(float x, float y, float w, float h) noexce
+         !are_finite_floats({x, y, w, h}) || w < 0.0f || h < 0.0f || clip_push_depth_ >= 32) {
+         return;
+     }
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = target_draw_list();
+     if (dl == nullptr)
+         return;
+     dl->PushClipRect(ImVec2(x, y), ImVec2(x + w, y + h), true);
+-    ++clip_push_depth_;
++    if (dl == glass_list_)
++        ++glass_clip_depth_;
++    else
++        ++clip_push_depth_;
+ #endif
+ }
+ 
+ void Dx12ImGuiOverlay::pop_clip_rect() noexcept
+ {
+ #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+-    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr || clip_push_depth_ <= 0)
++    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr)
+         return;
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = target_draw_list();
+     if (dl == nullptr)
+         return;
++    if (dl == glass_list_) {
++        if (glass_clip_depth_ <= 0)
++            return;
++        dl->PopClipRect();
++        --glass_clip_depth_;
++        return;
++    }
++    if (clip_push_depth_ <= 0)
++        return;
+     dl->PopClipRect();
+     --clip_push_depth_;
+ #endif
+@@ -2149,7 +2184,7 @@ void Dx12ImGuiOverlay::draw_rect_outline(float x, float y, float w, float h,
+         w <= 0.0f || h <= 0.0f) {
+         return;
+     }
+-    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ImDrawList* dl = target_draw_list();
+     if (dl == nullptr)
+         return;
+     const ImU32 color = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+@@ -2159,6 +2194,174 @@ void Dx12ImGuiOverlay::draw_rect_outline(float x, float y, float w, float h,
+ #endif
+ }
+ 
++ImDrawList* Dx12ImGuiOverlay::target_draw_list() noexcept
++{
++#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
++    if (glass_redirect_ && glass_list_ != nullptr)
++        return glass_list_;
++    return ImGui::GetCurrentContext() != nullptr ? ImGui::GetForegroundDrawList() : nullptr;
++#else
++    return nullptr;
++#endif
++}
++
++void Dx12ImGuiOverlay::glass_frame_start() noexcept
++{
++#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
++    glass_redirect_ = false;
++    glass_used_ = false;
++    glass_clip_depth_ = 0;
++    if (!vise::glass::installed() || ImGui::GetCurrentContext() == nullptr)
++        return;
++    if (glass_list_ == nullptr)
++        glass_list_ = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
++    glass_list_->_ResetForNewFrame();
++    glass_list_->Flags = ImDrawListFlags_AntiAliasedLines | ImDrawListFlags_AntiAliasedLinesUseTex |
++                         ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AllowVtxOffset;
++    glass_list_->PushTextureID(ImGui::GetIO().Fonts->TexID);
++    glass_list_->PushClipRect(ImVec2(0.0f, 0.0f), ImVec2(4096.0f, 4096.0f), false);
++    glass_list_->AddCallback(&Dx12ImGuiOverlay::glass_begin_callback, nullptr);
++#endif
++}
++
++bool Dx12ImGuiOverlay::ensure_glass_texture(uint32_t width, uint32_t height) noexcept
++{
++    if (glass_texture_ && glass_w_ == width && glass_h_ == height)
++        return true;
++    if (!device_ || width == 0u || height == 0u || width > 4096u || height > 4096u)
++        return false;
++    D3D12_HEAP_PROPERTIES heap{};
++    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
++    heap.CreationNodeMask = 1u;
++    heap.VisibleNodeMask = 1u;
++    D3D12_RESOURCE_DESC desc{};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = width;
++    desc.Height = height;
++    desc.DepthOrArraySize = 1u;
++    desc.MipLevels = 1u;
++    desc.Format = rtv_format_;
++    desc.SampleDesc.Count = 1u;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    D3D12_CLEAR_VALUE clear{};
++    clear.Format = rtv_format_;
++    clear.Color[3] = 1.0f;
++    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
++    HRESULT hr = device_->CreateCommittedResource(
++        &heap, D3D12_HEAP_FLAG_NONE, &desc,
++        static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++        &clear, IID_PPV_ARGS(&texture));
++    if (FAILED(hr) || !texture)
++        return false;
++    if (!glass_rtv_heap_) {
++        D3D12_DESCRIPTOR_HEAP_DESC rtv{};
++        rtv.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++        rtv.NumDescriptors = 1u;
++        hr = device_->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&glass_rtv_heap_));
++        if (FAILED(hr))
++            return false;
++    }
++    device_->CreateRenderTargetView(texture.Get(), nullptr,
++                                    glass_rtv_heap_->GetCPUDescriptorHandleForHeapStart());
++    if (glass_texture_)
++        glass_retired_.push_back(glass_texture_); // slots may still show it: never freed
++    glass_texture_ = texture;
++    glass_w_ = width;
++    glass_h_ = height;
++    vise::glass::set_replacement(texture.Get(), rtv_format_);
++    return true;
++}
++
++void Dx12ImGuiOverlay::glass_begin_callback(const ImDrawList*, const ImDrawCmd*)
++{
++    Dx12ImGuiOverlay* self = g_active_overlay;
++    if (self == nullptr || !self->glass_texture_ || !self->glass_rtv_heap_ || !self->command_list_)
++        return;
++    ID3D12GraphicsCommandList* list = self->command_list_.Get();
++    D3D12_RESOURCE_BARRIER barrier{};
++    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    barrier.Transition.pResource = self->glass_texture_.Get();
++    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    barrier.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(
++        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    list->ResourceBarrier(1u, &barrier);
++    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = self->glass_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
++    list->OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
++    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++    list->ClearRenderTargetView(rtv, black, 0u, nullptr);
++}
++
++void Dx12ImGuiOverlay::glass_end_callback(const ImDrawList*, const ImDrawCmd*)
++{
++    Dx12ImGuiOverlay* self = g_active_overlay;
++    if (self == nullptr || !self->glass_texture_ || !self->command_list_)
++        return;
++    ID3D12GraphicsCommandList* list = self->command_list_.Get();
++    D3D12_RESOURCE_BARRIER barrier{};
++    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    barrier.Transition.pResource = self->glass_texture_.Get();
++    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    barrier.Transition.StateAfter = static_cast<D3D12_RESOURCE_STATES>(
++        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    list->ResourceBarrier(1u, &barrier);
++    list->OMSetRenderTargets(1u, &self->glass_backbuffer_rtv_, FALSE, nullptr);
++}
++
++bool Dx12ImGuiOverlay::glass_begin(float* out_w, float* out_h) noexcept
++{
++#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
++    if (!imgui_in_frame_ || glass_list_ == nullptr || glass_redirect_)
++        return false;
++    uint32_t w = 0u;
++    uint32_t h = 0u;
++    if (!vise::glass::selected_size(w, h) || !ensure_glass_texture(w, h))
++        return false;
++    glass_redirect_ = true;
++    glass_used_ = true;
++    glass_clip_depth_ = 0;
++    glass_list_->PushClipRect(ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(w), static_cast<float>(h)), false);
++    ++glass_clip_depth_;
++    if (out_w)
++        *out_w = static_cast<float>(w);
++    if (out_h)
++        *out_h = static_cast<float>(h);
++    return true;
++#else
++    (void)out_w; (void)out_h;
++    return false;
++#endif
++}
++
++void Dx12ImGuiOverlay::glass_end() noexcept
++{
++#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
++    if (!glass_redirect_ || glass_list_ == nullptr)
++        return;
++    while (glass_clip_depth_ > 0) {
++        glass_list_->PopClipRect();
++        --glass_clip_depth_;
++    }
++    glass_redirect_ = false;
++#endif
++}
++
++int Dx12ImGuiOverlay::glass_control(int op, int value, char* out, std::size_t out_len) noexcept
++{
++    switch (op) {
++    case 0: return static_cast<int>(vise::glass::candidate_count());
++    case 1: return vise::glass::select(value);
++    case 2: return vise::glass::candidate_info(static_cast<uint32_t>(value), out, out_len) ? 1 : 0;
++    case 3: return vise::glass::selected();
++    case 4: return vise::glass::active() ? 1 : 0;
++    case 5: return vise::glass::installed() ? 1 : 0;
++    default: return 0;
++    }
++}
++
+ void Dx12ImGuiOverlay::rebuild_custom_fonts()
+ {
+ #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+@@ -2171,7 +2374,13 @@ void Dx12ImGuiOverlay::rebuild_custom_fonts()
+     if (fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
+         return;
+     ImGui::SetCurrentContext(imgui_ctx_);
++    // Local fix (2026-12-14): ImGui 1.91.6 frees the font atlas SRV slot in
++    // InvalidateDeviceObjects, but CreateDeviceObjects below writes the atlas into that
++    // same slot again without allocating it. Left marked free, the next image loaded
++    // takes it and the atlas and the image overwrite each other (garbled text or picture).
++    const auto srv_used_before_rebuild = srv_used_mask_;
+     ImGui_ImplDX12_InvalidateDeviceObjects();
++    srv_used_mask_ = srv_used_before_rebuild;
+ 
+     ImGuiIO& io = ImGui::GetIO();
+     io.Fonts->Clear();
+@@ -2518,6 +2727,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
+     swap_chain_ = swap_chain;
+     command_queue_ = command_queue;
+     device_ = sc_device;
++    (void)vise::glass::install(device_.Get());
+     rtv_descriptor_size_ =
+         device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+     srv_descriptor_size_ =
+@@ -2998,7 +3208,10 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
+         imgui_in_frame_ = true;
+         font_push_depth_ = 0;
+         clip_push_depth_ = 0;
++        glass_frame_start();
+         draw_overlay_ui();
++        if (glass_redirect_)
++            glass_end();
+         if (ImDrawList* dl = ImGui::GetForegroundDrawList()) {
+             while (clip_push_depth_ > 0) {
+                 dl->PopClipRect();
+@@ -3017,9 +3230,16 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
+         flush_live_canvases(imgui_slot);
+ 
+         ImDrawData* draw_data = ImGui::GetDrawData();
++        if (draw_data != nullptr && glass_used_ && glass_list_ != nullptr && glass_texture_) {
++            glass_list_->AddCallback(&Dx12ImGuiOverlay::glass_end_callback, nullptr);
++            draw_data->AddDrawList(glass_list_);
++            glass_last_ms_ = GetTickCount64();
++        }
+         if (draw_data != nullptr && std::fabs(ui_scale - 1.0f) > 0.001f) {
+             for (int list = 0; list < draw_data->CmdListsCount; ++list) {
+                 ImDrawList* cmd_list = draw_data->CmdLists[list];
++                if (cmd_list == glass_list_)
++                    continue; // drawn in the glass texture's own pixels
+                 for (ImDrawVert& v : cmd_list->VtxBuffer) {
+                     v.pos.x *= ui_scale;
+                     v.pos.y *= ui_scale;
+@@ -3037,8 +3257,10 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
+             draw_data->FramebufferScale = ImVec2(1.0f, 1.0f);
+         }
+ 
++        glass_backbuffer_rtv_ = slot.rtv_handle;
+         ImGui_ImplDX12_RenderDrawData(draw_data, command_list_.Get());
+     }
++    vise::glass::set_active(glass_last_ms_ != 0u && GetTickCount64() - glass_last_ms_ < 400u);
+ 
+     D3D12_RESOURCE_BARRIER to_present{};
+     to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+diff --git a/core/src/game_ui.cpp b/core/src/game_ui.cpp
+index 8f753d4..0631db6 100644
+--- a/core/src/game_ui.cpp
++++ b/core/src/game_ui.cpp
+@@ -5713,6 +5713,13 @@ void phone_event_checked(void* user)
+     // uses the script's default branch, which still pops its own queue entry.
+     uint32_t event[3]{};
+     std::memcpy(event, call.event, sizeof(event));
++    if (event[0] == 0x984750E7u)
++        runtime.phone_focus_seq.fetch_add(1u, std::memory_order_acq_rel);
++    if (runtime.phone_modal.load(std::memory_order_acquire)) {
++        const uint32_t ignored_type = 0u;
++        std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
++        return;
++    }
+     const uint32_t type = event[0];
+     const uint32_t parameter = event[2];
+     uint8_t inputs = 0u;
+@@ -7437,6 +7444,29 @@ vise_status_t VISE_CALL api_phone_is_open(void* ctx, int32_t* out_open) noexcept
+     return VISE_OK;
+ }
+ 
++// Local addition (phone glass): while a mod app is shown over the home screen,
++// the home's events (focus, launch on A, exit on B) are dropped in
++// phone_event_checked, as VISE already does for its own tile launches.
++// (Writing _enableInputs at +0x40 was tried first: the grid still moved.)
++vise_status_t VISE_CALL api_phone_set_inputs(void* ctx, int32_t enabled) noexcept
++{
++    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
++    if (!runtime)
++        return VISE_ERR_INVALID_ARG;
++    runtime->phone_modal.store(enabled == 0, std::memory_order_release);
++    return VISE_OK;
++}
++
++// Local addition: the number of home focus events seen so far (see phone_focus_seq).
++vise_status_t VISE_CALL api_phone_focus_seq(void* ctx, uint32_t* out_seq) noexcept
++{
++    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
++    if (!runtime || !out_seq)
++        return VISE_ERR_INVALID_ARG;
++    *out_seq = runtime->phone_focus_seq.load(std::memory_order_acquire);
++    return VISE_OK;
++}
++
+ // ---------------------------------------------------------------------------
+ // Native UiCallScreen (0xDD4396C6, class 0x15D17818) phone call support.
+ // ---------------------------------------------------------------------------
+@@ -12880,6 +12910,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
+     api.map_style_remove = &api_map_style_remove;
+     api.map_sprite_add = &api_map_sprite_add;
+     api.map_sprite_remove = &api_map_sprite_remove;
++    api.phone_set_inputs = &api_phone_set_inputs;
++    api.phone_focus_seq = &api_phone_focus_seq;
+     return &api;
+ }
+ 
+diff --git a/plugins/luau/include/vise_luau.h b/plugins/luau/include/vise_luau.h
+index f2542fb..c6dbda6 100644
+--- a/plugins/luau/include/vise_luau.h
++++ b/plugins/luau/include/vise_luau.h
+@@ -198,6 +198,12 @@ typedef struct vise_luau_ui_bridge_v1 {
+         float a,
+         float rounding,
+         float thickness);
++
++    /* Local addition (phone glass): draw into the in-game phone's screen texture
++     * between glass_begin and glass_end. */
++    int (VISE_CALL *glass_begin)(void *ctx, float *out_w, float *out_h);
++    void (VISE_CALL *glass_end)(void *ctx);
++    int (VISE_CALL *glass_control)(void *ctx, int op, int value, char *out, size_t out_len);
+ } vise_luau_ui_bridge_v1;
+ 
+ /* Bind or clear the optional host UI bridge. Passing NULL clears the bridge.
+diff --git a/plugins/luau/src/plugin.cpp b/plugins/luau/src/plugin.cpp
+index 76bc753..4146d6c 100644
+--- a/plugins/luau/src/plugin.cpp
++++ b/plugins/luau/src/plugin.cpp
+@@ -1413,6 +1413,7 @@ private:
+     static int install_api(lua_State*);
+     static int require_module(lua_State*);
+     static int log(lua_State*);
++    static int trace_ctl(lua_State*);
+     static int register_tick(lua_State*);
+     static int register_unload(lua_State*);
+     static int hot_keep(lua_State*);
+@@ -1445,6 +1446,7 @@ private:
+     static int input_pad_type(lua_State*);
+     static int input_pad_name(lua_State*);
+     static int input_pad_backend(lua_State*);
++    static int input_block_game_keys(lua_State*);
+     static int events_on(lua_State*);
+     static int events_off(lua_State*);
+     static int events_emit(lua_State*);
+@@ -1494,6 +1496,9 @@ private:
+     static int ui_canvas_destroy(lua_State*);
+     static int ui_viewport_size(lua_State*);
+     static int ui_push_clip_rect(lua_State*);
++    static int ui_glass_begin(lua_State*);
++    static int ui_glass_end(lua_State*);
++    static int ui_glass_debug(lua_State*);
+     static int ui_pop_clip_rect(lua_State*);
+     static int ui_draw_rect_outline(lua_State*);
+     static int gameui_available(lua_State*);
+@@ -1534,6 +1539,8 @@ private:
+     static int gameui_phone_is_open(lua_State*);
+     static int gameui_phone_screen_rect(lua_State*);
+     static int gameui_phone_set_screen_rect(lua_State*);
++    static int gameui_phone_set_inputs(lua_State*);
++    static int gameui_phone_focus_seq(lua_State*);
+     static int gameui_phone_call_show(lua_State*);
+     static int gameui_phone_call_update(lua_State*);
+     static int gameui_phone_call_end(lua_State*);
+@@ -1653,6 +1660,8 @@ private:
+     std::vector<uint32_t> owned_groups_;
+     std::vector<uint64_t> owned_pages_;
+     std::vector<uint32_t> owned_phone_apps_;
++    // Local addition: the game key block this script asked for (0 = none).
++    int game_key_block_ = 0;
+     // Label watches this script holds. The core counts holders and puts forced
+     // rows back when the last one lets go, so a reloaded script keeps them.
+     std::vector<uint32_t> owned_label_watches_;
+@@ -1945,6 +1954,8 @@ int Script::install_api(lua_State* vm)
+     lua_createtable(vm, 0, 16);
+     lua_pushcfunction(vm, log, "vise.log");
+     lua_setfield(vm, -2, "log");
++    lua_pushcfunction(vm, trace_ctl, "vise.trace_ctl");
++    lua_setfield(vm, -2, "trace_ctl");
+     lua_pushcfunction(vm, register_tick, "vise.on_tick");
+     lua_setfield(vm, -2, "on_tick");
+     lua_pushcfunction(vm, register_unload, "vise.on_unload");
+@@ -2039,6 +2050,8 @@ int Script::install_api(lua_State* vm)
+     lua_setfield(vm, -2, "pad_name");
+     lua_pushcfunction(vm, input_pad_backend, "vise.input.pad_backend");
+     lua_setfield(vm, -2, "pad_backend");
++    lua_pushcfunction(vm, input_block_game_keys, "vise.input.block_game_keys");
++    lua_setfield(vm, -2, "block_game_keys");
+     lua_setreadonly(vm, -1, true);
+     lua_setfield(vm, -2, "input");
+ 
+@@ -2171,6 +2184,12 @@ int Script::install_api(lua_State* vm)
+     lua_setfield(vm, -2, "viewport_size");
+     lua_pushcfunction(vm, ui_push_clip_rect, "vise.ui.push_clip_rect");
+     lua_setfield(vm, -2, "push_clip_rect");
++    lua_pushcfunction(vm, ui_glass_begin, "vise.ui.glass_begin");
++    lua_setfield(vm, -2, "glass_begin");
++    lua_pushcfunction(vm, ui_glass_end, "vise.ui.glass_end");
++    lua_setfield(vm, -2, "glass_end");
++    lua_pushcfunction(vm, ui_glass_debug, "vise.ui.glass_debug");
++    lua_setfield(vm, -2, "glass_debug");
+     lua_pushcfunction(vm, ui_pop_clip_rect, "vise.ui.pop_clip_rect");
+     lua_setfield(vm, -2, "pop_clip_rect");
+     lua_pushcfunction(vm, ui_draw_rect_outline, "vise.ui.draw_rect_outline");
+@@ -2255,6 +2274,10 @@ int Script::install_api(lua_State* vm)
+     lua_setfield(vm, -2, "is_open");
+     lua_pushcfunction(vm, gameui_phone_screen_rect, "vise.gameui.phone.screen_rect");
+     lua_setfield(vm, -2, "screen_rect");
++    lua_pushcfunction(vm, gameui_phone_set_inputs, "vise.gameui.phone.set_inputs");
++    lua_setfield(vm, -2, "set_inputs");
++    lua_pushcfunction(vm, gameui_phone_focus_seq, "vise.gameui.phone.focus_seq");
++    lua_setfield(vm, -2, "focus_seq");
+     lua_pushcfunction(vm, gameui_phone_set_screen_rect, "vise.gameui.phone.set_screen_rect");
+     lua_setfield(vm, -2, "set_screen_rect");
+     lua_pushcfunction(vm, gameui_phone_call_show, "vise.gameui.phone.call_show");
+@@ -2364,6 +2387,90 @@ int Script::install_api(lua_State* vm)
+     return 0;
+ }
+ 
++// Local addition (2026-12-15, research only): drive VISE's native call tracer from a
++// script. trace_ctl("start", dedup_ms) clears and starts recording every game native
++// call; trace_ctl("stop", path) stops, writes the retained calls to path (JSONL) and
++// every hash seen with its hit count to path .. ".summary.tsv". Returns a status line.
++int Script::trace_ctl(lua_State* vm)
++{
++    const char* op = luaL_checkstring(vm, 1);
++    struct Api {
++        uint32_t size, version;
++        void* ctx;
++        uint32_t(__cdecl* is_enabled)(void*);
++        void(__cdecl* set_enabled)(void*, uint32_t);
++        void(__cdecl* set_flags)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
++        int(__cdecl* add_allow)(void*, uint64_t);
++        int(__cdecl* add_block)(void*, uint64_t);
++        void(__cdecl* clear_filters)(void*);
++        void(__cdecl* clear_records)(void*);
++        void(__cdecl* stats)(void*, void*);
++        uint32_t(__cdecl* snapshot_recent)(void*, void*, uint32_t);
++        uint32_t(__cdecl* snapshot_summary)(void*, void*, uint32_t);
++        int(__cdecl* dump_to_file)(void*, const char*, uint32_t);
++        void(__cdecl* record_event)(void*, const void*);
++    };
++    struct Stats {
++        uint64_t total_hits, unique_hashes, recorded_events, retained_events;
++        uint32_t enabled, game_hook_active;
++    };
++    struct Summary {
++        uint64_t hash, hit_count;
++        uint32_t arg_count, is_unnamed;
++        uint64_t last_args[4], last_result;
++        char name[96];
++    };
++    using GetBridge = int(__cdecl*)(void*, uint32_t);
++    HMODULE core = ::GetModuleHandleW(L"vise_core.dll");
++    const auto get = core ? reinterpret_cast<GetBridge>(::GetProcAddress(core, "vise_core_get_native_tracer_bridge")) : nullptr;
++    Api api{};
++    if (!get || !get(&api, sizeof(api)) || api.size < sizeof(api) || !api.set_enabled) {
++        lua_pushstring(vm, "tracer unavailable");
++        return 1;
++    }
++    Stats st{};
++    char line[256] = {};
++    if (std::strcmp(op, "start") == 0) {
++        const auto dedup = static_cast<uint32_t>(luaL_optinteger(vm, 2, 0));
++        api.set_enabled(api.ctx, 0);
++        api.clear_filters(api.ctx);
++        api.set_flags(api.ctx, 0u, 1u, 0u, dedup);
++        api.clear_records(api.ctx);
++        api.set_enabled(api.ctx, 1);
++        api.stats(api.ctx, &st);
++        std::snprintf(line, sizeof(line), "trace started, game hook active=%u", st.game_hook_active);
++    } else if (std::strcmp(op, "stop") == 0) {
++        const char* path = luaL_checkstring(vm, 2);
++        api.set_enabled(api.ctx, 0);
++        api.stats(api.ctx, &st);
++        const int dumped = api.dump_to_file(api.ctx, path, 1u);
++        std::vector<Summary> rows(static_cast<std::size_t>(st.unique_hashes) + 16u);
++        const uint32_t n = api.snapshot_summary(api.ctx, rows.data(), static_cast<uint32_t>(rows.size()));
++        const std::string summary_path = std::string(path) + ".summary.tsv";
++        if (FILE* f = std::fopen(summary_path.c_str(), "wb")) {
++            std::fprintf(f, "hash\thits\targs\tunnamed\tname\targ0\targ1\targ2\targ3\tresult\n");
++            for (uint32_t i = 0; i < n && i < rows.size(); ++i) {
++                const auto& r = rows[i];
++                std::fprintf(f, "0x%016llX\t%llu\t%u\t%u\t%.96s\t0x%llX\t0x%llX\t0x%llX\t0x%llX\t0x%llX\n",
++                             static_cast<unsigned long long>(r.hash), static_cast<unsigned long long>(r.hit_count),
++                             r.arg_count, r.is_unnamed, r.name,
++                             static_cast<unsigned long long>(r.last_args[0]), static_cast<unsigned long long>(r.last_args[1]),
++                             static_cast<unsigned long long>(r.last_args[2]), static_cast<unsigned long long>(r.last_args[3]),
++                             static_cast<unsigned long long>(r.last_result));
++            }
++            std::fclose(f);
++        }
++        std::snprintf(line, sizeof(line), "trace stopped: hits=%llu unique=%llu retained=%llu dump=%d summary=%u hook=%u",
++                      static_cast<unsigned long long>(st.total_hits), static_cast<unsigned long long>(st.unique_hashes),
++                      static_cast<unsigned long long>(st.retained_events), dumped, n, st.game_hook_active);
++    } else {
++        lua_pushstring(vm, "unknown op");
++        return 1;
++    }
++    lua_pushstring(vm, line);
++    return 1;
++}
++
+ int Script::log(lua_State* vm)
+ {
+     auto& self = script(vm);
+@@ -3133,6 +3240,30 @@ int Script::input_pad_name(lua_State* vm)
+     return 1;
+ }
+ 
++static int set_game_key_block(int mode) noexcept
++{
++    using SetFn = int(VISE_CALL*)(int);
++    HMODULE core = ::GetModuleHandleW(L"vise_core.dll");
++    const auto fn = core ? reinterpret_cast<SetFn>(::GetProcAddress(core, "vise_core_set_game_key_block")) : nullptr;
++    return fn ? fn(mode) : 0;
++}
++
++// vise.input.block_game_keys(mode): 0 lets the game see every key, 1 hides
++// Backspace/Escape and the pad's B from it, 2 also the typing keys. Scripts
++// still read them.
++// Returns whether the block is in place. Let go when the script unloads.
++int Script::input_block_game_keys(lua_State* vm)
++{
++    auto& self = script(vm);
++    const auto mode = static_cast<int>(luaL_checkinteger(vm, 1));
++    if (mode < 0 || mode > 2)
++        luaL_argerror(vm, 1, "mode must be 0, 1 or 2");
++    const int ok = set_game_key_block(mode);
++    self.game_key_block_ = ok ? mode : 0;
++    lua_pushboolean(vm, ok != 0);
++    return 1;
++}
++
+ int Script::input_pad_backend(lua_State* vm)
+ {
+     vise::luau::request_pad_polling();
+@@ -5427,6 +5558,52 @@ int Script::ui_viewport_size(lua_State* vm)
+     return 2;
+ }
+ 
++// Phone glass (local addition). glass_begin() -> width, height of the phone's screen
++// texture, or nil; until glass_end() the vise.ui drawing goes to that texture.
++int Script::ui_glass_begin(lua_State* vm)
++{
++    auto& self = script(vm);
++    const auto& bridge = self.require_ui_bridge(vm, "glass_begin");
++    float w = 0.0f;
++    float h = 0.0f;
++    if (!ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, glass_begin), sizeof(bridge.glass_begin)) ||
++        bridge.glass_begin == nullptr || bridge.glass_begin(bridge.ctx, &w, &h) == 0) {
++        lua_pushnil(vm);
++        return 1;
++    }
++    lua_pushnumber(vm, static_cast<double>(w));
++    lua_pushnumber(vm, static_cast<double>(h));
++    return 2;
++}
++
++int Script::ui_glass_end(lua_State* vm)
++{
++    auto& self = script(vm);
++    const auto& bridge = self.require_ui_bridge(vm, "glass_end");
++    if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, glass_end), sizeof(bridge.glass_end)) &&
++        bridge.glass_end != nullptr)
++        bridge.glass_end(bridge.ctx);
++    return 0;
++}
++
++// glass_debug(op, value) -> number, string: 0 count, 1 select, 2 info, 3 selected,
++// 4 active, 5 installed.
++int Script::ui_glass_debug(lua_State* vm)
++{
++    auto& self = script(vm);
++    const auto& bridge = self.require_ui_bridge(vm, "glass_debug");
++    const int op = static_cast<int>(luaL_checkinteger(vm, 1));
++    const int value = static_cast<int>(luaL_optinteger(vm, 2, 0));
++    char text[256] = {};
++    int result = 0;
++    if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, glass_control), sizeof(bridge.glass_control)) &&
++        bridge.glass_control != nullptr)
++        result = bridge.glass_control(bridge.ctx, op, value, text, sizeof(text));
++    lua_pushinteger(vm, result);
++    lua_pushstring(vm, text);
++    return 2;
++}
++
+ int Script::ui_push_clip_rect(lua_State* vm)
+ {
+     auto& self = script(vm);
+@@ -6718,6 +6895,10 @@ int Script::gameui_phone_contact_poll(lua_State* vm)
+ 
+ void Script::release_gameui_entries() noexcept
+ {
++    if (game_key_block_ != 0) {
++        (void)set_game_key_block(0);
++        game_key_block_ = 0;
++    }
+     if (runtime_ && vm_) {
+         const auto& owners = runtime_->station_owners;
+         for (std::size_t i = owners.size(); i-- > 0;) {
+@@ -6899,6 +7080,35 @@ int Script::gameui_phone_screen_rect(lua_State* vm)
+     return 4;
+ }
+ 
++int Script::gameui_phone_set_inputs(lua_State* vm)
++{
++    const auto* bridge = gameui_bridge(vm);
++    if (!bridge ||
++        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_set_inputs),
++                           sizeof(bridge->phone_set_inputs)) ||
++        !bridge->phone_set_inputs) {
++        return push_gameui_unavailable(vm);
++    }
++    const bool on = lua_toboolean(vm, 1) != 0;
++    return push_gameui_ok(vm, bridge->phone_set_inputs(bridge->ctx, on ? 1 : 0));
++}
++
++// Local addition: the home's focus-event count, or nil when the core has none.
++int Script::gameui_phone_focus_seq(lua_State* vm)
++{
++    const auto* bridge = gameui_bridge(vm);
++    uint32_t seq = 0u;
++    if (!bridge ||
++        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_focus_seq),
++                           sizeof(bridge->phone_focus_seq)) ||
++        !bridge->phone_focus_seq || bridge->phone_focus_seq(bridge->ctx, &seq) != VISE_OK) {
++        lua_pushnil(vm);
++        return 1;
++    }
++    lua_pushnumber(vm, static_cast<double>(seq));
++    return 1;
++}
++
+ int Script::gameui_phone_set_screen_rect(lua_State* vm)
+ {
+     const auto* bridge = gameui_bridge(vm);
+diff --git a/scripts/lib/game_ui.luau b/scripts/lib/game_ui.luau
+index 1a77f74..e8e2630 100644
+--- a/scripts/lib/game_ui.luau
++++ b/scripts/lib/game_ui.luau
+@@ -767,6 +767,8 @@ export type PhoneAppOptions = {
+     icon_path: string?,
+     icon_key: (string | number)?,
+     icon: (string | number)?,
++    -- A stock app's id: the tile opens that app's real page (a clone tile).
++    stock_id: number?,
+     on_open: ((number) -> ())?,
+ }
+ 
+diff --git a/scripts/lib/game_ui_native.luau b/scripts/lib/game_ui_native.luau
+index 30f85ba..cceb631 100644
+--- a/scripts/lib/game_ui_native.luau
++++ b/scripts/lib/game_ui_native.luau
+@@ -628,7 +628,18 @@ local function build(g: NativeTable): any
+         if is_zero_key(key) then
+             return nil, "app needs an icon_path or icon_key"
+         end
+-        local id, err = call(g.phone.app_add, tostring(name), opts.label, key)
++        -- stock_id: the tile carries a stock app's id, so A opens that app's real page.
++        local stock = opts.stock_id
++        if stock ~= nil and (type(stock) ~= "number" or stock <= 0 or stock > 0xFFFFFFFF
++            or stock ~= math.floor(stock)) then
++            return nil, "stock_id is not a 32-bit app id"
++        end
++        local id, err
++        if stock ~= nil then
++            id, err = call(g.phone.app_add, tostring(name), opts.label, key, stock)
++        else
++            id, err = call(g.phone.app_add, tostring(name), opts.label, key)
++        end
+         if type(id) ~= "number" then
+             return false, err or "the native bridge refused the app"
+         end
+diff --git a/core/include/vise/phone_glass.hpp b/core/include/vise/phone_glass.hpp
+new file mode 100644
+index 0000000..1dcc89d
+--- /dev/null
++++ b/core/include/vise/phone_glass.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++
++// Phone glass (local addition, 2026-12-14): show a texture of ours on the in-game phone's
++// screen. The title samples its phone render target through descriptor slots that the
++// runtime (VODKA) makes with ID3D12Device::CreateShaderResourceView and copies with
++// CopyDescriptorsSimple. While active, every view of the selected render target is made
++// from our texture instead, so the title itself draws our picture on the 3D phone.
++
++#ifdef _WIN32
++
++#ifndef WIN32_LEAN_AND_MEAN
++#  define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#  define NOMINMAX
++#endif
++#include <windows.h>
++#include <d3d12.h>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace vise::glass {
++
++// Hooks the device's view creation and descriptor copies. Safe to call more than once.
++bool install(ID3D12Device* device) noexcept;
++bool installed() noexcept;
++
++// Render targets that could be the phone's screen, in the order they were first seen.
++uint32_t candidate_count() noexcept;
++// One line about candidate `index` (size, format, views made and copied, age).
++bool candidate_info(uint32_t index, char* out, std::size_t out_len) noexcept;
++// -1: none. Returns the candidate now selected.
++int select(int index) noexcept;
++int selected() noexcept;
++bool selected_size(uint32_t& width, uint32_t& height) noexcept;
++
++// Our texture. It must stay alive for the rest of the process once given.
++void set_replacement(ID3D12Resource* texture, DXGI_FORMAT format) noexcept;
++// While active, views of the selected candidate show the replacement.
++void set_active(bool active) noexcept;
++bool active() noexcept;
++
++} // namespace vise::glass
++
++#endif // _WIN32
+diff --git a/core/src/phone_glass.cpp b/core/src/phone_glass.cpp
+new file mode 100644
+index 0000000..fe72d0e
+--- /dev/null
++++ b/core/src/phone_glass.cpp
+@@ -0,0 +1,487 @@
++// Phone glass: see vise/phone_glass.hpp. Local addition (2026-12-14).
++
++#include <vise/phone_glass.hpp>
++#include <vise/vtable_hook.hpp>
++
++#include <atomic>
++#include <cstdio>
++#include <map>
++#include <vector>
++
++namespace vise::glass {
++namespace {
++
++// ID3D12Device vtable slots (checked against d3d12.h's C vtable with offsetof).
++constexpr std::size_t slot_create_cbv = 17u;
++constexpr std::size_t slot_create_srv = 18u;
++constexpr std::size_t slot_create_uav = 19u;
++constexpr std::size_t slot_copy_descriptors = 23u;
++constexpr std::size_t slot_copy_descriptors_simple = 24u;
++
++constexpr std::size_t max_candidates = 64u;
++constexpr std::size_t max_views = 16384u;
++
++using CreateCbvFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*,
++                                             D3D12_CPU_DESCRIPTOR_HANDLE);
++using CreateSrvFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*,
++                                             const D3D12_SHADER_RESOURCE_VIEW_DESC*,
++                                             D3D12_CPU_DESCRIPTOR_HANDLE);
++using CreateUavFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, ID3D12Resource*,
++                                             const D3D12_UNORDERED_ACCESS_VIEW_DESC*,
++                                             D3D12_CPU_DESCRIPTOR_HANDLE);
++using CopyFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*,
++                                        const UINT*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*,
++                                        const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE);
++using CopySimpleFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE,
++                                              D3D12_CPU_DESCRIPTOR_HANDLE,
++                                              D3D12_DESCRIPTOR_HEAP_TYPE);
++
++CreateCbvFn g_orig_cbv = nullptr;
++CreateSrvFn g_orig_srv = nullptr;
++CreateUavFn g_orig_uav = nullptr;
++CopyFn g_orig_copy = nullptr;
++CopySimpleFn g_orig_copy_simple = nullptr;
++
++vise::core::VtableHook g_hook_cbv;
++vise::core::VtableHook g_hook_srv;
++vise::core::VtableHook g_hook_uav;
++vise::core::VtableHook g_hook_copy;
++vise::core::VtableHook g_hook_copy_simple;
++
++struct Candidate {
++    ID3D12Resource* resource = nullptr; // one reference held
++    D3D12_RESOURCE_DESC desc{};
++    uint64_t first_ms = 0u;
++    uint64_t last_ms = 0u;
++    uint64_t made = 0u;
++    uint64_t copied = 0u;
++};
++
++struct View {
++    int candidate = -1;
++    bool has_desc = false;
++    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
++    SIZE_T from = 0u; // 0: made by CreateShaderResourceView; else the copied slot
++};
++
++SRWLOCK g_lock = SRWLOCK_INIT;
++std::vector<Candidate> g_candidates;
++std::map<SIZE_T, View> g_views;
++std::atomic<std::size_t> g_view_count{0u};
++std::atomic<bool> g_installed{false};
++std::atomic<int> g_selected{-1};
++std::atomic<bool> g_active{false};
++ID3D12Device* g_device = nullptr;
++UINT g_step = 0u;
++ID3D12Resource* g_replacement = nullptr;
++D3D12_SHADER_RESOURCE_VIEW_DESC g_replacement_desc{};
++
++struct Exclusive {
++    Exclusive() noexcept { AcquireSRWLockExclusive(&g_lock); }
++    ~Exclusive() { ReleaseSRWLockExclusive(&g_lock); }
++};
++
++bool rgba8_family(DXGI_FORMAT f) noexcept
++{
++    switch (f) {
++    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
++    case DXGI_FORMAT_B8G8R8A8_UNORM:
++    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++        return true;
++    default:
++        return false;
++    }
++}
++
++bool could_be_screen(const D3D12_RESOURCE_DESC& d) noexcept
++{
++    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
++           (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
++           d.DepthOrArraySize == 1u && d.MipLevels == 1u && d.SampleDesc.Count == 1u &&
++           d.Width >= 128u && d.Width <= 2048u && d.Height >= 128u && d.Height <= 2048u &&
++           rgba8_family(d.Format);
++}
++
++bool same_desc(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) noexcept
++{
++    return a.Width == b.Width && a.Height == b.Height && a.Format == b.Format &&
++           a.Flags == b.Flags && a.Dimension == b.Dimension;
++}
++
++// True when the game let go of `resource`: only our reference is left.
++bool only_ours(ID3D12Resource* resource) noexcept
++{
++    resource->AddRef();
++    return resource->Release() == 1u;
++}
++
++// Local addition (2026-12-15): a full list used to stay full for the rest of the
++// session, so a phone screen made later (the phone reopened, a car's own render
++// targets filling the list) was never found. A slot is reused instead: first one
++// whose texture the game freed, else the one unused longest (not seen for 10 s).
++// The selected slot is never reused. Its views are forgotten with it.
++int reusable_slot_locked() noexcept
++{
++    const int sel = g_selected.load(std::memory_order_acquire);
++    const uint64_t now = GetTickCount64();
++    int oldest = -1;
++    for (std::size_t i = 0; i < g_candidates.size(); ++i) {
++        if (static_cast<int>(i) == sel)
++            continue;
++        const auto& c = g_candidates[i];
++        if (c.resource == nullptr || only_ours(c.resource))
++            return static_cast<int>(i);
++        if (now - c.last_ms >= 10000u &&
++            (oldest < 0 || c.last_ms < g_candidates[static_cast<std::size_t>(oldest)].last_ms))
++            oldest = static_cast<int>(i);
++    }
++    return oldest;
++}
++
++// Candidate index of `resource`, adding it when new. -1: not a candidate. Caller holds the lock.
++int candidate_of_locked(ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc) noexcept
++{
++    for (std::size_t i = 0; i < g_candidates.size(); ++i) {
++        if (g_candidates[i].resource == resource && same_desc(g_candidates[i].desc, desc))
++            return static_cast<int>(i);
++    }
++    int slot = -1;
++    if (g_candidates.size() >= max_candidates) {
++        slot = reusable_slot_locked();
++        if (slot < 0)
++            return -1;
++        for (auto it = g_views.begin(); it != g_views.end();) {
++            if (it->second.candidate == slot)
++                it = g_views.erase(it);
++            else
++                ++it;
++        }
++        g_view_count.store(g_views.size(), std::memory_order_release);
++        auto& old = g_candidates[static_cast<std::size_t>(slot)];
++        if (old.resource)
++            old.resource->Release();
++        old.resource = nullptr;
++    }
++    resource->AddRef();
++    Candidate c{};
++    c.resource = resource;
++    c.desc = desc;
++    c.first_ms = GetTickCount64();
++    c.last_ms = c.first_ms;
++    if (slot >= 0) {
++        g_candidates[static_cast<std::size_t>(slot)] = c;
++        return slot;
++    }
++    g_candidates.push_back(c);
++    return static_cast<int>(g_candidates.size() - 1u);
++}
++
++void forget_range_locked(SIZE_T start, SIZE_T end) noexcept
++{
++    auto it = g_views.lower_bound(start);
++    while (it != g_views.end() && it->first < end)
++        it = g_views.erase(it);
++    g_view_count.store(g_views.size(), std::memory_order_release);
++}
++
++void remember_locked(SIZE_T at, const View& view) noexcept
++{
++    if (g_views.size() >= max_views && g_views.find(at) == g_views.end())
++        g_views.erase(g_views.begin());
++    g_views[at] = view;
++    g_view_count.store(g_views.size(), std::memory_order_release);
++}
++
++bool replacing(int candidate) noexcept
++{
++    return candidate >= 0 && g_active.load(std::memory_order_acquire) &&
++           g_selected.load(std::memory_order_acquire) == candidate && g_replacement != nullptr;
++}
++
++void STDMETHODCALLTYPE hook_cbv(ID3D12Device* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
++                                D3D12_CPU_DESCRIPTOR_HANDLE at)
++{
++    g_orig_cbv(self, desc, at);
++    if (g_view_count.load(std::memory_order_acquire) != 0u) {
++        Exclusive lock;
++        forget_range_locked(at.ptr, at.ptr + 1u);
++    }
++}
++
++void STDMETHODCALLTYPE hook_uav(ID3D12Device* self, ID3D12Resource* resource, ID3D12Resource* counter,
++                                const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
++                                D3D12_CPU_DESCRIPTOR_HANDLE at)
++{
++    g_orig_uav(self, resource, counter, desc, at);
++    if (g_view_count.load(std::memory_order_acquire) != 0u) {
++        Exclusive lock;
++        forget_range_locked(at.ptr, at.ptr + 1u);
++    }
++}
++
++void STDMETHODCALLTYPE hook_srv(ID3D12Device* self, ID3D12Resource* resource,
++                                const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
++                                D3D12_CPU_DESCRIPTOR_HANDLE at)
++{
++    int candidate = -1;
++    if (resource != nullptr && resource != g_replacement) {
++        const D3D12_RESOURCE_DESC rd = resource->GetDesc();
++        if (could_be_screen(rd)) {
++            Exclusive lock;
++            candidate = candidate_of_locked(resource, rd);
++            if (candidate >= 0) {
++                View v{};
++                v.candidate = candidate;
++                v.has_desc = desc != nullptr;
++                if (desc)
++                    v.desc = *desc;
++                remember_locked(at.ptr, v);
++                auto& c = g_candidates[static_cast<std::size_t>(candidate)];
++                ++c.made;
++                c.last_ms = GetTickCount64();
++            } else {
++                forget_range_locked(at.ptr, at.ptr + 1u);
++            }
++        }
++    }
++    if (candidate < 0 && g_view_count.load(std::memory_order_acquire) != 0u) {
++        Exclusive lock;
++        forget_range_locked(at.ptr, at.ptr + 1u);
++    }
++    if (replacing(candidate)) {
++        g_orig_srv(self, g_replacement, &g_replacement_desc, at);
++        return;
++    }
++    g_orig_srv(self, resource, desc, at);
++}
++
++void STDMETHODCALLTYPE hook_copy_simple(ID3D12Device* self, UINT count,
++                                        D3D12_CPU_DESCRIPTOR_HANDLE dst,
++                                        D3D12_CPU_DESCRIPTOR_HANDLE src,
++                                        D3D12_DESCRIPTOR_HEAP_TYPE type)
++{
++    g_orig_copy_simple(self, count, dst, src, type);
++    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || count == 0u || g_step == 0u ||
++        g_view_count.load(std::memory_order_acquire) == 0u)
++        return;
++    std::vector<std::pair<SIZE_T, int>> overwrite;
++    {
++        Exclusive lock;
++        const SIZE_T span = static_cast<SIZE_T>(count) * g_step;
++        std::vector<std::pair<SIZE_T, View>> found;
++        for (auto it = g_views.lower_bound(src.ptr); it != g_views.end() && it->first < src.ptr + span; ++it) {
++            View v = it->second;
++            v.from = it->first;
++            found.emplace_back(dst.ptr + (it->first - src.ptr), v);
++        }
++        forget_range_locked(dst.ptr, dst.ptr + span);
++        for (const auto& f : found) {
++            remember_locked(f.first, f.second);
++            if (f.second.candidate >= 0 && static_cast<std::size_t>(f.second.candidate) < g_candidates.size()) {
++                ++g_candidates[static_cast<std::size_t>(f.second.candidate)].copied;
++                g_candidates[static_cast<std::size_t>(f.second.candidate)].last_ms = GetTickCount64();
++            }
++            overwrite.emplace_back(f.first, f.second.candidate);
++        }
++    }
++    for (const auto& o : overwrite) {
++        if (replacing(o.second))
++            g_orig_srv(self, g_replacement, &g_replacement_desc, D3D12_CPU_DESCRIPTOR_HANDLE{o.first});
++    }
++}
++
++void STDMETHODCALLTYPE hook_copy(ID3D12Device* self, UINT dst_ranges,
++                                 const D3D12_CPU_DESCRIPTOR_HANDLE* dst_starts, const UINT* dst_sizes,
++                                 UINT src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts,
++                                 const UINT* src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type)
++{
++    g_orig_copy(self, dst_ranges, dst_starts, dst_sizes, src_ranges, src_starts, src_sizes, type);
++    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || g_step == 0u || dst_starts == nullptr ||
++        g_view_count.load(std::memory_order_acquire) == 0u)
++        return;
++    Exclusive lock;
++    for (UINT i = 0; i < dst_ranges; ++i) {
++        const UINT n = dst_sizes ? dst_sizes[i] : 1u;
++        forget_range_locked(dst_starts[i].ptr, dst_starts[i].ptr + static_cast<SIZE_T>(n) * g_step);
++    }
++}
++
++// Makes every known view of the selected candidate again: from the replacement (on) or
++// from the candidate itself (off).
++void rewrite_views(bool on) noexcept
++{
++    if (g_device == nullptr || g_orig_srv == nullptr)
++        return;
++    const int sel = g_selected.load(std::memory_order_acquire);
++    if (sel < 0)
++        return;
++    std::vector<std::pair<SIZE_T, View>> made;
++    std::vector<std::pair<SIZE_T, View>> copied;
++    ID3D12Resource* original = nullptr;
++    {
++        Exclusive lock;
++        if (static_cast<std::size_t>(sel) >= g_candidates.size())
++            return;
++        original = g_candidates[static_cast<std::size_t>(sel)].resource;
++        for (const auto& [at, v] : g_views) {
++            if (v.candidate != sel)
++                continue;
++            (v.from == 0u ? made : copied).emplace_back(at, v);
++        }
++    }
++    for (const auto& [at, v] : made) {
++        if (on && g_replacement)
++            g_orig_srv(g_device, g_replacement, &g_replacement_desc, D3D12_CPU_DESCRIPTOR_HANDLE{at});
++        else
++            g_orig_srv(g_device, original, v.has_desc ? &v.desc : nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{at});
++    }
++    for (const auto& [at, v] : copied) {
++        if (on && g_replacement) {
++            g_orig_srv(g_device, g_replacement, &g_replacement_desc, D3D12_CPU_DESCRIPTOR_HANDLE{at});
++        } else if (g_orig_copy_simple) {
++            bool source_still_ours = false;
++            {
++                Exclusive lock;
++                const auto it = g_views.find(v.from);
++                source_still_ours = it != g_views.end() && it->second.candidate == sel;
++            }
++            if (source_still_ours)
++                g_orig_copy_simple(g_device, 1u, D3D12_CPU_DESCRIPTOR_HANDLE{at},
++                                   D3D12_CPU_DESCRIPTOR_HANDLE{v.from},
++                                   D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++            else
++                g_orig_srv(g_device, original, v.has_desc ? &v.desc : nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{at});
++        }
++    }
++}
++
++} // namespace
++
++bool install(ID3D12Device* device) noexcept
++{
++    if (device == nullptr)
++        return false;
++    if (g_installed.load(std::memory_order_acquire))
++        return true;
++    g_device = device;
++    g_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    void* orig = nullptr;
++    if (!g_hook_srv.install(device, slot_create_srv, reinterpret_cast<void*>(&hook_srv), &orig))
++        return false;
++    g_orig_srv = reinterpret_cast<CreateSrvFn>(orig);
++    if (g_hook_copy_simple.install(device, slot_copy_descriptors_simple,
++                                   reinterpret_cast<void*>(&hook_copy_simple), &orig))
++        g_orig_copy_simple = reinterpret_cast<CopySimpleFn>(orig);
++    if (g_hook_copy.install(device, slot_copy_descriptors, reinterpret_cast<void*>(&hook_copy), &orig))
++        g_orig_copy = reinterpret_cast<CopyFn>(orig);
++    if (g_hook_cbv.install(device, slot_create_cbv, reinterpret_cast<void*>(&hook_cbv), &orig))
++        g_orig_cbv = reinterpret_cast<CreateCbvFn>(orig);
++    if (g_hook_uav.install(device, slot_create_uav, reinterpret_cast<void*>(&hook_uav), &orig))
++        g_orig_uav = reinterpret_cast<CreateUavFn>(orig);
++    g_installed.store(true, std::memory_order_release);
++    return true;
++}
++
++bool installed() noexcept
++{
++    return g_installed.load(std::memory_order_acquire);
++}
++
++uint32_t candidate_count() noexcept
++{
++    Exclusive lock;
++    return static_cast<uint32_t>(g_candidates.size());
++}
++
++bool candidate_info(uint32_t index, char* out, std::size_t out_len) noexcept
++{
++    if (out == nullptr || out_len == 0u)
++        return false;
++    Exclusive lock;
++    if (index >= g_candidates.size()) {
++        out[0] = '\0';
++        return false;
++    }
++    const auto& c = g_candidates[index];
++    std::size_t slots = 0u;
++    for (const auto& [at, v] : g_views)
++        if (v.candidate == static_cast<int>(index))
++            ++slots;
++    const uint64_t now = GetTickCount64();
++    std::snprintf(out, out_len,
++                  "#%u %llux%u fmt=%d flags=0x%X made=%llu copied=%llu slots=%zu seen=%.1fs last=%.1fs res=%p",
++                  index, static_cast<unsigned long long>(c.desc.Width), c.desc.Height,
++                  static_cast<int>(c.desc.Format), static_cast<unsigned>(c.desc.Flags),
++                  static_cast<unsigned long long>(c.made), static_cast<unsigned long long>(c.copied),
++                  slots, (now - c.first_ms) / 1000.0, (now - c.last_ms) / 1000.0,
++                  static_cast<void*>(c.resource));
++    return true;
++}
++
++int select(int index) noexcept
++{
++    const bool was_active = g_active.load(std::memory_order_acquire);
++    if (was_active) {
++        rewrite_views(false);
++    }
++    {
++        Exclusive lock;
++        if (index < 0 || static_cast<std::size_t>(index) >= g_candidates.size())
++            index = -1;
++    }
++    g_selected.store(index, std::memory_order_release);
++    if (was_active && index >= 0)
++        rewrite_views(true);
++    return index;
++}
++
++int selected() noexcept
++{
++    return g_selected.load(std::memory_order_acquire);
++}
++
++bool selected_size(uint32_t& width, uint32_t& height) noexcept
++{
++    const int sel = g_selected.load(std::memory_order_acquire);
++    Exclusive lock;
++    if (sel < 0 || static_cast<std::size_t>(sel) >= g_candidates.size())
++        return false;
++    width = static_cast<uint32_t>(g_candidates[static_cast<std::size_t>(sel)].desc.Width);
++    height = g_candidates[static_cast<std::size_t>(sel)].desc.Height;
++    return true;
++}
++
++void set_replacement(ID3D12Resource* texture, DXGI_FORMAT format) noexcept
++{
++    const bool was_active = g_active.load(std::memory_order_acquire);
++    if (was_active)
++        rewrite_views(false);
++    if (texture)
++        texture->AddRef(); // kept for the rest of the process: slots may still show it
++    g_replacement = texture;
++    g_replacement_desc = {};
++    g_replacement_desc.Format = format;
++    g_replacement_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    g_replacement_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    g_replacement_desc.Texture2D.MipLevels = 1u;
++    if (was_active)
++        rewrite_views(true);
++}
++
++void set_active(bool on) noexcept
++{
++    if (g_active.load(std::memory_order_acquire) == on)
++        return;
++    g_active.store(on, std::memory_order_release);
++    rewrite_views(on);
++}
++
++bool active() noexcept
++{
++    return g_active.load(std::memory_order_acquire);
++}
++
++} // namespace vise::glass
