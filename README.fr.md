@@ -7,15 +7,15 @@
 ![Écrans de Spotify APP MOD](docs/images/showcase.png)
 <sub>Écrans générés à partir du vrai script de l'app, avec des pochettes inventées (aperçus, pas des captures en jeu).</sub>
 
-> **Source du fork fusionné Ho-Lee-Shit (23 décembre 2026).** Ce dépôt réunit désormais le
+> **Version fusionnée du 23 décembre 2026.** Le dépôt réunit désormais le
 > [Spotify APP MOD](https://github.com/LimPack1/Spotify-app-mod-GTVI) de LimPack et le
 > [fork Crime City Game 6 Spotify Radio](https://github.com/Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio).
-> Il contient l'appli de téléphone, le moteur radio et les corrections audio de LimPack, ainsi que nos corrections
-> d'interface : The Vault garde son nom et son icône, tandis que la ligne donneuse cachée fournit le libellé et
-> l'icône de Spotify. La page locale de configuration est aussi traduite en anglais dans ce fork. Les réglages
-> d'égalisation, de basses/aigus et de gain de loudness de l'ancien fork ne sont volontairement pas repris.
-> **LimPack** doit être crédité pour l'appli et la base radio fusionnée ; la radio d'origine est de **c4k3ss**.
-> Voir [Credits](README.md#credits).
+> La version contient l'appli de téléphone, le moteur radio et les corrections audio de LimPack, ainsi que les
+> corrections d'interface de la version 0.5.0 : The Vault garde son nom et son icône, tandis que la ligne donneuse
+> cachée fournit le libellé et l'icône de Spotify. La page locale de configuration est aussi traduite en anglais.
+> Les réglages d'égalisation, de basses/aigus et de gain de loudness de l'ancienne version autonome ne sont
+> volontairement pas repris. **LimPack** doit être crédité pour l'appli et la base radio fusionnée ; la radio
+> d'origine est de **c4k3ss**. Voir [Credits](README.md#credits).
 
 > **Mod de fan non officiel.** Sans lien avec Rockstar Games, Take-Two Interactive ou Spotify, et non approuvé par
 > eux. « GTA » et « Spotify » sont des marques de leurs propriétaires, citées seulement pour dire avec quoi le mod

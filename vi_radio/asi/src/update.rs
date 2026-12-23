@@ -18,8 +18,8 @@
 //! A launch check that did run turns the probation checks off for the rest of that session: an update it installed
 //! leaves the state of the next version, which they would take for stale and clear.
 //!
-//! `vi_radio.toml` next to the DLL (see Modes): `auto_update = on | ask | off` (stable releases; default off in this
-//! fork; `true` / `false` as before) and `auto_update_rc = off | on | ask` (release candidates; default off). Updates come from this fork's GitHub releases. Keep them off unless a matching release is published. `ask` shows
+//! `vi_radio.toml` next to the DLL (see Modes): `auto_update = on | ask | off` (stable releases; default off;
+//! `true` / `false` as before) and `auto_update_rc = off | on | ask` (release candidates; default off). Updates come from Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio GitHub releases. Keep them off unless a matching release is published. `ask` shows
 //! a Yes / No box at launch; a Yes downloads it, and it loads at the next game start like any update.
 //!
 //! Not covered: the process dying between the two renames of a swap (microseconds) leaves only `<name>.old`
@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(modes("AUTO_UPDATE = FALSE"), m(Off, Off));
         assert_eq!(modes("auto_update = true\n"), m(On, Off));
         assert_eq!(modes("# auto_update = false\n"), m(Off, Off));
-        // defaults in this fork: stable and RC updates off; checks target this fork's releases when enabled
+        // defaults: stable and RC updates off; checks target Ho-Lee-Shit releases when enabled
         assert_eq!(modes(""), m(Off, Off));
         assert_eq!(modes("auto_update = ask"), m(Ask, Off));
         assert_eq!(modes("auto_update = \"ask\""), m(Ask, Off));

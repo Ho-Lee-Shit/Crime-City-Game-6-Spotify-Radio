@@ -36,17 +36,18 @@ volume du jeu dans le mélangeur Windows compté une seule fois) ; volume de la 
 `vi_radio.toml` est livré avec
 `auto_update = off` : **ne le supprime pas**, sinon vi_radio se remet tout seul à la version d'origine.
 
+
 ---
 
-## Ho-Lee-Shit fork integration (2026-12-23, English)
+## Merged release integration (2026-12-23, English)
 
-This source tree merges LimPack's [Spotify APP MOD](https://github.com/LimPack1/Spotify-app-mod-GTVI)
+The source tree merges LimPack's [Spotify APP MOD](https://github.com/LimPack1/Spotify-app-mod-GTVI)
 (MIT) with the Ho-Lee-Shit Crime City Game 6 Spotify Radio fork and the original
 [c4k3ss radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) (MIT). LimPack's phone app, VISE
 integration, phone-aware radio engine and audio changes remain in place and credited to LimPack.
 The original radio remains credited to c4k3ss.
 
-Ported from the Ho-Lee-Shit fork (v0.4.0/v0.4.1, MIT):
+Ported from Ho-Lee-Shit v0.4.0/v0.4.1 (MIT):
 
 - the Spotify wheel row uses the hidden donor row's existing text label and icon key;
 - the donor label's real text object is retargeted to "Spotify" (and caught on later lookups), so
@@ -55,31 +56,31 @@ Ported from the Ho-Lee-Shit fork (v0.4.0/v0.4.1, MIT):
   music are left alone;
 - song title/artist objects are set up before `patch_ui`, and the localhost sign-in page is in English.
 
-**Not ported:** the fork's `car_audio.rs`, car gain/bass/treble EQ, `-100 dB` volume change, and
+**Not ported from v0.4.x:** `car_audio.rs`, car gain/bass/treble EQ, the `-100 dB` volume change, and
 streamed-song loudness boost/local-file auto-level changes. LimPack's audio path is unchanged.
-The fork also makes its updater default to `off` and targets releases of
+The updater now defaults to `off` and targets releases of
 Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio; no update is requested unless `auto_update` is enabled.
 
-The fork's MIT terms and the original c4k3ss notice remain; see `LICENSE` in this folder and at
+MIT terms for the fork and the original c4k3ss notice remain; see `LICENSE` in the radio folder and at
 the repository root.
 
-## Intégration du fork Ho-Lee-Shit (23 décembre 2026)
+## Intégration de la version fusionnée (23 décembre 2026)
 
-Cet arbre réunit le [Spotify APP MOD](https://github.com/LimPack1/Spotify-app-mod-GTVI) de LimPack
+L'arbre source réunit le [Spotify APP MOD](https://github.com/LimPack1/Spotify-app-mod-GTVI) de LimPack
 (MIT), le fork Ho-Lee-Shit Crime City Game 6 Spotify Radio et la
 [radio d'origine c4k3ss](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) (MIT). L'appli, l'intégration
 VISE, le moteur radio et les changements audio de LimPack sont conservés et crédités à LimPack.
 La radio d'origine reste créditée à c4k3ss.
 
-Repris du fork Ho-Lee-Shit (v0.4.0/v0.4.1, MIT) : la ligne Spotify utilise le libellé et l'icône
+Repris de Ho-Lee-Shit v0.4.0/v0.4.1 (MIT) : la ligne Spotify utilise le libellé et l'icône
 réels de la ligne donneuse cachée ; l'objet texte du libellé donneur est redirigé vers « Spotify »
 (y compris lors d'une résolution ultérieure), l'objet texte de The Vault n'étant qu'un modèle de
 vtable et n'étant jamais renommé ; l'icône est installée dans l'emplacement de la donneuse avec
 rafraîchissement de l'interface, sans toucher l'icône ni la musique de The Vault ; les objets de
 titre/artiste sont préparés avant `patch_ui` ; la page de connexion locale est en anglais.
 
-**Non repris :** `car_audio.rs`, l'égalisation gain/basses/aigus, le volume à -100 dB, le boost de
-loudness des morceaux en streaming et la normalisation automatique des fichiers locaux. Le chemin
-audio de LimPack est inchangé. Le fork met aussi son updater à `off` par défaut et le pointe vers
-les versions de Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio ; aucune mise à jour n'est demandée
-sans activation explicite de `auto_update`.
+**Non repris de v0.4.x :** `car_audio.rs`, l'égalisation gain/basses/aigus, le volume à -100 dB, le
+boost de loudness des morceaux en streaming et la normalisation automatique des fichiers locaux.
+Le chemin audio de LimPack est inchangé. L'updater passe à `off` par défaut et cible les versions
+de Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio ; aucune mise à jour n'est demandée sans activation
+explicite de `auto_update`.
