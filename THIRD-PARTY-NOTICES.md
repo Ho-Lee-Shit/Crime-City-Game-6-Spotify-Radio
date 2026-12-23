@@ -7,13 +7,12 @@ Every license text is in `licenses/`.
 
 | Component | Author | License | Where |
 |---|---|---|---|
-| [VISE](https://github.com/letilav0/VISE) (commit 81f76bf, with the local changes in `vise/`) | letilav0 | MIT | `xinput1_4.dll`, `vise_core.dll`, `plugins/vise-luau.asi`, `scripts/lib/`, `profiles/` — `licenses/VISE.txt` |
-| [Luau](https://github.com/luau-lang/luau) (inside VISE's Luau plugin) | Roblox Corporation, Lua.org | MIT | `licenses/Luau.txt` |
 | [GTA-VI-Spotify-Radio (vi_radio)](https://github.com/c4k3ss/GTA-VI-Spotify-Radio), modified | c4k3ss | MIT | `vi_radio/` source, compiled into the station plugin — `licenses/vi_radio-c4k3ss.txt` |
 | Rust crates below, compiled into spotify_phone.asi and vi_radio.asi | their authors | see table | `licenses/rust/<crate>-<version>/` |
 
 ## Not shipped
 
+- **[VISE](https://github.com/letilav0/VISE)** (letilav0, MIT), the mod loader: you install the official version yourself.
 - **Game files**: none. You need your own copy of the game.
 - **the Spotify desktop app**: you install it yourself; the mod only talks to it.
 - **Fonts**: the mod copies Segoe UI from your own `C:\Windows\Fonts` at start-up; no font is distributed.
@@ -24,17 +23,22 @@ Every license text is in `licenses/`.
 | Crate | Version | License | Source |
 |---|---|---|---|
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
+| arrayref | 0.3.9 | BSD-2-Clause | https://github.com/droundy/arrayref |
+| arrayvec | 0.7.9 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec |
 | aws-lc-rs | 1.20.0 | ISC AND (Apache-2.0 OR ISC) | https://github.com/aws/aws-lc-rs |
 | aws-lc-sys | 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | https://github.com/aws/aws-lc-rs |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
+| bitflags | 1.3.2 | MIT/Apache-2.0 | https://github.com/bitflags/bitflags |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
+| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
 | bytes | 1.12.2 | MIT | https://github.com/tokio-rs/bytes |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | digest | 0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
+| fdeflate | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
 | generic-array | 0.14.7 | MIT | https://github.com/fizyk20/generic-array.git |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
@@ -45,9 +49,11 @@ Every license text is in `licenses/`.
 | log | 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
 | memchr | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | memchr | 2.8.4 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
+| miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
+| png | 0.17.16 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
 | quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
 | ring | 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring |
@@ -60,8 +66,12 @@ Every license text is in `licenses/`.
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | simd-adler32 | 0.3.10 | MIT | https://github.com/mcountryman/simd-adler32 |
+| strict-num | 0.1.1 | MIT | https://github.com/RazrFalcon/strict-num |
 | subtle | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
 | syn | 2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
+| tiny-skia | 0.11.4 | BSD-3-Clause | https://github.com/RazrFalcon/tiny-skia |
+| tiny-skia-path | 0.11.4 | BSD-3-Clause | https://github.com/RazrFalcon/tiny-skia/tree/master/path |
+| ttf-parser | 0.25.1 | MIT OR Apache-2.0 | https://github.com/harfbuzz/ttf-parser |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | https://github.com/paholg/typenum |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
 | untrusted | 0.9.0 | ISC | https://github.com/briansmith/untrusted |
@@ -86,3 +96,7 @@ Every license text is in `licenses/`.
 | zeroize | 1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
 | zlib-rs | 0.6.9 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
+| zune-core | 0.4.12 | MIT OR Apache-2.0 OR Zlib |  |
+| zune-jpeg | 0.4.21 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
+
+`zune-core` and `zune-jpeg` publish no license file in their crates; they are used under the Zlib license they declare.

@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{mpsc, Mutex};
 
+pub mod phone;
 pub mod smtc;
 pub mod spotify;
 
@@ -39,6 +40,7 @@ pub struct Handle {
     generation: u32,
 }
 
+type HudFn = unsafe extern "C" fn(*mut c_void, *const c_void);
 type EventFn = unsafe extern "C" fn(*mut c_void, StrView, StrView);
 
 #[repr(C)]
@@ -70,6 +72,8 @@ const VISE_OK: i32 = 0;
 const VISE_ERR_INVALID_ARG: i32 = 1;
 const VISE_ERR_ABI_MISMATCH: i32 = 2;
 const EMIT_DEFERRED: u32 = 1;
+/// `register_hud` in the host table (ABI 1.4): read only when the table is long enough.
+const REGISTER_HUD_AT: usize = 152;
 
 static HOST: AtomicPtr<HostApi> = AtomicPtr::new(std::ptr::null_mut());
 static TX: Mutex<Option<mpsc::Sender<String>>> = Mutex::new(None);
@@ -110,6 +114,14 @@ unsafe extern "C" fn on_cmd(_user: *mut c_void, _name: StrView, payload: StrView
     }
 }
 
+unsafe extern "C" fn on_screen(_user: *mut c_void, _name: StrView, payload: StrView) {
+    phone::message(&payload.to_string());
+}
+
+unsafe extern "C" fn on_frame(_user: *mut c_void, _draw: *const c_void) {
+    phone::game_draws();
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vise_plugin_init(host: *const HostApi, info: *mut PluginInfo) -> i32 {
     if host.is_null() || info.is_null() {
@@ -138,6 +150,16 @@ pub unsafe extern "C" fn vise_plugin_init(host: *const HostApi, info: *mut Plugi
     let mut handle = Handle { id: 0, generation: 0 };
     let sub = h.subscribe_event.unwrap();
     let st = sub(h.ctx, StrView::new("spotify:cmd"), on_cmd, std::ptr::null_mut(), &mut handle);
+    let mut handle = Handle { id: 0, generation: 0 };
+    if st == VISE_OK && sub(h.ctx, StrView::new("spotify:screen"), on_screen, std::ptr::null_mut(), &mut handle) == VISE_OK {
+        phone::start("spotify:glass", spotify::scripts_dir());
+        if h.abi_minor >= 4 && h.size as usize >= REGISTER_HUD_AT + 8 {
+            type Register = unsafe extern "C" fn(*mut c_void, HudFn, *mut c_void, *mut Handle) -> i32;
+            if let Some(hud) = host.cast::<u8>().add(REGISTER_HUD_AT).cast::<Option<Register>>().read() {
+                hud(h.ctx, on_frame, std::ptr::null_mut(), &mut Handle { id: 0, generation: 0 });
+            }
+        }
+    }
     if st == VISE_OK {
         log("spotify-phone: ready");
     }
@@ -146,6 +168,7 @@ pub unsafe extern "C" fn vise_plugin_init(host: *const HostApi, info: *mut Plugi
 
 #[no_mangle]
 pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const HostApi) {
+    phone::stop();
     HOST.store(std::ptr::null_mut(), Ordering::SeqCst);
     // Dropping the sender ends the worker loop after its current request.
     if let Ok(mut g) = TX.lock() {
@@ -160,11 +183,16 @@ mod tests {
 
     static EMITTED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
     static SUB: Mutex<Option<usize>> = Mutex::new(None);
+    static SCREEN: Mutex<Option<usize>> = Mutex::new(None);
+    static FRAMES: Mutex<Option<usize>> = Mutex::new(None);
 
     unsafe extern "C" fn fake_log(_: *mut c_void, _: i32, _: StrView) {}
     unsafe extern "C" fn fake_sub(_: *mut c_void, name: StrView, f: EventFn, _: *mut c_void, h: *mut Handle) -> i32 {
-        assert_eq!(name.to_string(), "spotify:cmd");
-        *SUB.lock().unwrap() = Some(f as usize);
+        match name.to_string().as_str() {
+            "spotify:cmd" => *SUB.lock().unwrap() = Some(f as usize),
+            "spotify:screen" => *SCREEN.lock().unwrap() = Some(f as usize),
+            other => panic!("{other}"),
+        }
         (*h).id = 1;
         VISE_OK
     }
@@ -174,12 +202,25 @@ mod tests {
         VISE_OK
     }
 
+    unsafe extern "C" fn fake_hud(_: *mut c_void, f: HudFn, _: *mut c_void, _: *mut Handle) -> i32 {
+        *FRAMES.lock().unwrap() = Some(f as usize);
+        VISE_OK
+    }
+
+    /// The table of a VISE with ABI 1.4 or later: register_hud right after three more entries.
+    #[repr(C)]
+    struct NewerHost {
+        base: HostApi,
+        more: [usize; 3],
+        register_hud: unsafe extern "C" fn(*mut c_void, HudFn, *mut c_void, *mut Handle) -> i32,
+    }
+
     #[test]
     fn host_roundtrip() {
         // Same offsets as vise.h: emit_event sits at byte 120.
         assert_eq!(std::mem::offset_of!(HostApi, emit_event), 120);
-        let host = Box::leak(Box::new(HostApi {
-            size: std::mem::size_of::<HostApi>() as u32,
+        let host = Box::leak(Box::new(NewerHost { base: HostApi {
+            size: std::mem::size_of::<NewerHost>() as u32,
             abi_major: 1,
             abi_minor: 6,
             ctx: std::ptr::null_mut(),
@@ -188,7 +229,9 @@ mod tests {
             subscribe_event: Some(fake_sub),
             _unsubscribe_event: 0,
             emit_event: Some(fake_emit),
-        }));
+        }, more: [0; 3], register_hud: fake_hud }));
+        assert_eq!(std::mem::offset_of!(NewerHost, register_hud), REGISTER_HUD_AT);
+        let host: *const HostApi = (host as *const NewerHost).cast();
         let mut info: PluginInfo = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { vise_plugin_init(host, &mut info) }, VISE_OK);
         assert_eq!(unsafe { info.name.to_string() }, "spotify-phone");
@@ -203,6 +246,20 @@ mod tests {
         }
         let got = EMITTED.lock().unwrap().clone();
         assert_eq!(got[0].0, "spotify:error");
+        // the script says hello: it gets the fonts' widths and the state of the phone
+        assert!(FRAMES.lock().unwrap().is_some(), "asks VISE to say when the game draws");
+        let f: EventFn = unsafe { std::mem::transmute(SCREEN.lock().unwrap().unwrap()) };
+        unsafe { f(std::ptr::null_mut(), StrView::of("spotify:screen"), StrView::of(r#"{"hello":true}"#)) };
+        let mut glass = Vec::new();
+        for _ in 0..100 {
+            glass = EMITTED.lock().unwrap().iter().filter(|e| e.0 == "spotify:glass").cloned().collect();
+            if glass.len() >= 2 { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let fonts: serde_json::Value = serde_json::from_str(&glass[0].1).unwrap();
+        assert!(fonts["fonts"]["bold"][0].as_str().unwrap().starts_with("32:"));
+        assert!(glass[0].1.len() < 32768, "fits one VISE event: {}", glass[0].1.len());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&glass[1].1).unwrap()["live"], false);
         assert!(got[0].1.contains("commande inconnue"));
         unsafe { vise_plugin_shutdown(host) };
     }

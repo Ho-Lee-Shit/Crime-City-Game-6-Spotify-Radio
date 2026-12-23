@@ -1,6 +1,6 @@
 [package]
 name = "spotify_phone"
-version = "0.2.0"
+version = "1.3.0"
 edition = "2021"
 
 [lib]
@@ -15,7 +15,13 @@ getrandom = "0.3"
 # Windows' media controls (SMTC): local play/pause/skip, song info and cover
 windows = { version = "0.62", features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Com",
     # Spotify's window title, to find its session when Windows names it "Chromium.<id>"
-    "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+    "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading",
+    # the picture on the 3D phone (src/phone/handset.rs)
+    "Win32_Security", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
+# draws that picture: shapes and png, glyph outlines, jpg covers (src/phone/raster.rs)
+tiny-skia = "0.11"
+ttf-parser = "0.25"
+zune-jpeg = "0.4"
 
 [profile.release]
 opt-level = 3
@@ -26,3 +32,5 @@ strip = true
 [dev-dependencies]
 # tests only: compiles scripts/spotify_phone.luau with the real Luau compiler (syntax check)
 mlua = { version = "0.11", features = ["luau"] }
+# tests only: the shader that looks at the phone screen
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D_Fxc"] }

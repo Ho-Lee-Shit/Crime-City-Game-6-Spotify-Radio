@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{implement, Interface, Ref, HRESULT, IUnknown};
+use windows::core::{implement, Interface, Ref, GUID, HRESULT, IUnknown};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl,
+    CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
@@ -36,6 +37,11 @@ const BPM_LO: f64 = 60.0;
 const BPM_HI: f64 = 190.0;
 const PRIOR_BPM: f64 = 130.0;
 const PRIOR_OCT: f64 = 1.0;      // prior width in octaves
+/// spotify_phone patch, after upstream v0.3.3 (issues #11/#19): the capture is 7.1 and only its front pair is used.
+/// Asked for stereo, Windows folds an 8-channel device's audio into 2 and turns it down 11 to 15 dB: a quiet station on
+/// 7.1 headsets and speakers. A stereo device's audio is the front pair, unchanged.
+const CH: usize = 8;
+const MASK_7_1: u32 = 0x63f;
 
 /// Published: tempo (f32 bits, 0 = none yet), the time of one beat (f64 bits, QPC seconds), the last update (QPC s).
 pub static BPM: AtomicU32 = AtomicU32::new(0);
@@ -251,8 +257,8 @@ impl Drop for Handles {
     fn drop(&mut self) { for &h in &self.0 { if !h.is_null() { unsafe { CloseHandle(h); } } } }
 }
 
-unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
-    if ev == 0 { return Err("CreateEvent failed".into()); }
+/// An audio client on the process loopback of `pid`'s tree (not initialized yet).
+unsafe fn loopback_client(pid: u32) -> Result<IAudioClient, String> {
     let activation = Activation::new()?;
     let done = activation.event;
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -277,12 +283,140 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     hr.ok().map_err(|e| format!("process loopback activation: {e}"))?;
     let client: IAudioClient = unk.ok_or("no audio client")?.cast().map_err(|e| format!("IAudioClient: {e}"))?;
     wait.completed = true;
-    // 32-bit float: while Spotify is lowered to -80 dB for item 3 (inject.rs) the signal is 10000x smaller, which 16 bits
-    // would not hold; float keeps it exact
-    let fmt = WAVEFORMATEX { wFormatTag: 3 /* WAVE_FORMAT_IEEE_FLOAT */, nChannels: 2, nSamplesPerSec: SR, nAvgBytesPerSec: SR * 8,
-                             nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        2_000_000, 0, &fmt, None).map_err(|e| format!("Initialize: {e}"))?;
+    Ok(client)
+}
+
+/// 32-bit float at SR. Float: while Spotify is lowered to -80 dB for item 3 (inject.rs) the signal is 10000x smaller,
+/// which 16 bits would not hold; float keeps it exact.
+fn float_format(channels: u16, mask: u32) -> WAVEFORMATEXTENSIBLE {
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX { wFormatTag: 0xfffe /* WAVE_FORMAT_EXTENSIBLE */, nChannels: channels, nSamplesPerSec: SR,
+            nAvgBytesPerSec: SR * 4 * channels as u32, nBlockAlign: 4 * channels, wBitsPerSample: 32, cbSize: 22 },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+        dwChannelMask: mask,
+        SubFormat: GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71), // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    }
+}
+
+/// The capture's own audio session. Windows turns a capture down by the volume of the session it runs in: in the game's
+/// session, the game's volume in Windows' mixer counted twice (once here, once when the game plays our audio). Windows 11's
+/// mixer moves all of an app's sessions together, so this session's volume is read and undone (watch_session).
+const CAPTURE_SESSION: GUID = GUID::from_u128(0x3f0b7d14_52ce_4c1a_a8e6_91d4c07b26fa);
+/// Low half: the gain that undoes the session's volume (f32 bits); high half: the watch allowed to set it (0 = none), so
+/// a watch left behind in a slow Windows call cannot change the gain of the capture after it.
+static SESSION_GAIN: AtomicU64 = AtomicU64::new(0x3f80_0000);
+static NEXT_WATCH: AtomicU32 = AtomicU32::new(0);
+
+/// What the capture's session volume takes off, to give back (inject::capture_gain); 1 while no capture runs.
+pub fn session_gain() -> f32 { f32::from_bits(SESSION_GAIN.load(Ordering::Relaxed) as u32) }
+fn set_gain(id: u32, g: f32) {
+    let _ = SESSION_GAIN.try_update(Ordering::SeqCst, Ordering::SeqCst,
+        |c| ((c >> 32) as u32 == id).then_some((id as u64) << 32 | g.to_bits() as u64));
+}
+fn give_gain(id: u32) { SESSION_GAIN.store((id as u64) << 32 | 1f32.to_bits() as u64, Ordering::SeqCst); }
+/// Muted or (nearly) 0: the capture is silent, nothing to give back.
+fn undo_volume(v: f32, muted: bool) -> f32 { if muted || !v.is_finite() || v < 0.001 { 1.0 } else { 1.0 / v.min(1.0) } }
+
+/// The volume of this process's audio session `guid`, looked for on every active output device.
+unsafe fn find_session(guid: &GUID) -> Option<ISimpleAudioVolume> {
+    let want = format!("%B{{{guid:?}}}").to_ascii_uppercase(); // in a session instance id: ...%b{GUID}|1%b<pid>
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let col = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+    for i in 0..col.GetCount().unwrap_or(0) {
+        let Ok(dev) = col.Item(i) else { continue };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+        for j in 0..se.GetCount().unwrap_or(0) {
+            let Ok(c) = se.GetSession(j) else { continue };
+            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+            if c2.GetProcessId().unwrap_or(0) != std::process::id() { continue; }
+            let Ok(p) = c2.GetSessionInstanceIdentifier() else { continue };
+            let id = p.to_string().unwrap_or_default().to_ascii_uppercase();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if id.contains(&want) { return c.cast().ok(); }
+        }
+    }
+    None
+}
+
+/// The watch thread: the session's volume into SESSION_GAIN, every 50 ms (its reads can take 35 ms in the game, so not on
+/// the capture thread). The session is looked up at the start and after a failed read, 5 times per capture at most.
+unsafe fn watch_session(guid: GUID, id: u32, stop: &AtomicBool) {
+    let (mut vol, mut tries, mut find_at) = (None::<ISimpleAudioVolume>, 5, Instant::now());
+    let mut logged = (1f32, false);
+    while !stop.load(Ordering::SeqCst) {
+        if vol.is_none() && tries > 0 && Instant::now() >= find_at {
+            vol = find_session(&guid);
+            tries -= 1;
+            find_at = Instant::now() + Duration::from_secs(1);
+            if vol.is_none() && tries == 0 { log("beat: the capture's audio session was not found; keep the game at 100% in Windows' volume mixer"); }
+        }
+        if let Some(v) = &vol {
+            match (v.GetMasterVolume(), v.GetMute()) {
+                (Ok(m), Ok(mute)) => {
+                    let now = (m, mute.as_bool());
+                    set_gain(id, undo_volume(now.0, now.1));
+                    if (now.0 - logged.0).abs() > 0.02 || now.1 != logged.1 {
+                        logged = now;
+                        log(&format!("beat: the game is at {:.0}%{} in Windows' volume mixer: capture x{:.2}", m * 100.0,
+                                     if now.1 { ", muted" } else { "" }, undo_volume(now.0, now.1)));
+                    }
+                }
+                _ => { vol = None; set_gain(id, 1.0); }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// watch_session for as long as one capture runs.
+struct VolumeWatch { stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> }
+impl VolumeWatch {
+    fn start(guid: GUID) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let id = NEXT_WATCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1).max(1);
+        give_gain(id);
+        let thread = std::thread::Builder::new().name("vi_radio session volume".into()).spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                watch_session(guid, id, &s);
+                CoUninitialize();
+            }));
+            set_gain(id, 1.0);
+        }).ok();
+        Self { stop, thread }
+    }
+}
+impl Drop for VolumeWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let Some(h) = self.thread.take() else { return };
+        use std::os::windows::io::AsRawHandle;
+        if unsafe { WaitForSingleObject(h.as_raw_handle() as _, 2000) } == WAIT_OBJECT_0 { let _ = h.join(); }
+        else { UNLOAD_BLOCKED.store(true, Ordering::SeqCst); } // held up in Windows: our code must stay loaded
+        give_gain(0);
+    }
+}
+
+unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
+    if ev == 0 { return Err("CreateEvent failed".into()); }
+    // 7.1 in our own session; if refused, 7.1 in the game's, then stereo as before. A refused client is not used again.
+    let mut picked = None;
+    let mut refused = String::new();
+    for (c, mask, own) in [(CH, MASK_7_1, true), (CH, MASK_7_1, false), (2, 0x3, false)] {
+        let client = loopback_client(pid)?;
+        let fmt = float_format(c as u16, mask);
+        match client.Initialize(AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            2_000_000, 0, &fmt.Format, own.then_some(&CAPTURE_SESSION as *const GUID)) {
+            Ok(()) => { picked = Some((client, c, own)); break; }
+            Err(e) => refused += &format!(" {c} channels, own session {own}: {e};"),
+        }
+    }
+    let Some((client, ch, own)) = picked else { return Err(format!("Initialize:{refused}")); };
+    log(&format!("beat: capture open, {ch} channels, own session {own}{}{refused}", if refused.is_empty() { "" } else { "; refused:" }));
+    let _volume = VolumeWatch::start(if own { CAPTURE_SESSION } else { GUID::zeroed() });
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
@@ -308,8 +442,8 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
                 around_line = around.push(None, frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(None, frames as usize, now);
             } else {
-                let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
-                clean_samples(s, &mut stereo);
+                let s = std::slice::from_raw_parts(data as *const f32, frames as usize * ch);
+                front_pair(s, ch, &mut stereo);
                 mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
                 around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(Some(&stereo), frames as usize, now);
@@ -407,10 +541,17 @@ impl Around {
     }
 }
 
-/// Sanitize before BOTH injection/loudness and mono beat analysis, preserving finite samples unchanged.
-fn clean_samples(input: &[f32], output: &mut Vec<f32>) {
+/// The front pair of `ch`-channel frames (L R L R ...), sanitized before BOTH injection/loudness and mono beat analysis:
+/// finite samples unchanged, others 0. A packet with sound in the center and none in front left/right (a mono source)
+/// gives the center to both sides.
+fn front_pair(input: &[f32], ch: usize, output: &mut Vec<f32>) {
+    let fin = |x: f32| if x.is_finite() { x } else { 0.0 };
     output.clear();
-    output.extend(input.iter().map(|&x| if x.is_finite() { x } else { 0.0 }));
+    let center = ch >= 3
+        && input.chunks_exact(ch).all(|f| fin(f[0]) == 0.0 && fin(f[1]) == 0.0)
+        && input.chunks_exact(ch).any(|f| fin(f[2]) != 0.0);
+    let (l, r) = if center { (2, 2) } else { (0, 1) };
+    output.extend(input.chunks_exact(ch).flat_map(|f| [fin(f[l]), fin(f[r])]));
 }
 
 #[cfg(test)]
@@ -499,9 +640,93 @@ mod recovery_tests {
     }
 
     #[test]
+    fn front_pair_of_7_1() {
+        let frame = |l: f32, r: f32, c: f32, rest: f32| [l, r, c, rest, rest, rest, rest, rest];
+        let mut out = Vec::new();
+        front_pair(&[frame(0.5, -0.25, 0.0, 0.3), frame(f32::NAN, 0.1, 0.2, 0.0)].concat(), CH, &mut out);
+        assert_eq!(out, [0.5, -0.25, 0.0, 0.1], "the front pair as it is, nothing mixed in");
+        front_pair(&[frame(0.0, 0.0, 0.2, 0.0), frame(0.0, 0.0, -0.4, 0.0)].concat(), CH, &mut out);
+        assert_eq!(out, [0.2, 0.2, -0.4, -0.4], "a mono source in the center");
+        front_pair(&[0.0; 16], CH, &mut out);
+        assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn the_games_mixer_volume_is_undone_once() {
+        assert_eq!(undo_volume(1.0, false), 1.0);
+        assert_eq!(undo_volume(0.5, false), 2.0);
+        assert_eq!((undo_volume(0.0, false), undo_volume(0.5, true), undo_volume(f32::NAN, false)), (1.0, 1.0, 1.0));
+        give_gain(7);
+        set_gain(7, 2.0);
+        assert_eq!(session_gain(), 2.0);
+        set_gain(6, 5.0); // an older watch, late
+        assert_eq!(session_gain(), 2.0);
+        give_gain(0);
+        assert_eq!(session_gain(), 1.0);
+    }
+
+    /// The real thing on this PC: a tone from a child process at -20 dBFS, captured as Spotify is, with this process's
+    /// capture session at 100% then 50%. `cargo test --release live_capture_level -- --ignored --nocapture` (audible).
+    #[test]
+    #[ignore]
+    fn live_capture_level() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let wav = std::env::temp_dir().join("vi_radio_tone.wav");
+            let n = SR * 8;
+            let mut b = Vec::new();
+            b.extend(b"RIFF"); b.extend((36 + n * 4).to_le_bytes()); b.extend(b"WAVEfmt "); b.extend(16u32.to_le_bytes());
+            b.extend(1u16.to_le_bytes()); b.extend(2u16.to_le_bytes()); b.extend(SR.to_le_bytes()); b.extend((SR * 4).to_le_bytes());
+            b.extend(4u16.to_le_bytes()); b.extend(16u16.to_le_bytes()); b.extend(b"data"); b.extend((n * 4).to_le_bytes());
+            for k in 0..n {
+                let s = ((k as f64 * 440.0 * std::f64::consts::TAU / SR as f64).sin() * 0.1 * 32767.0) as i16;
+                b.extend(s.to_le_bytes()); b.extend(s.to_le_bytes());
+            }
+            std::fs::write(&wav, b).unwrap();
+            let mut child = std::process::Command::new("powershell").args(["-NoProfile", "-Command",
+                &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", wav.display())]).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(2000));
+            for (c, mask) in [(2usize, 0x3), (CH, MASK_7_1)] {
+                let client = loopback_client(child.id()).unwrap();
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0,
+                    &float_format(c as u16, mask).Format, Some(&CAPTURE_SESSION)).unwrap();
+                let cap: IAudioCaptureClient = client.GetService().unwrap();
+                client.Start().unwrap();
+                let watch = VolumeWatch::start(CAPTURE_SESSION);
+                std::thread::sleep(Duration::from_millis(300));
+                let ses = find_session(&CAPTURE_SESSION);
+                for v in [1.0f32, 0.5] {
+                    if let Some(s) = &ses { s.SetMasterVolume(v, std::ptr::null()).unwrap(); }
+                    std::thread::sleep(Duration::from_millis(400));
+                    let drain = |out: &mut Vec<f32>| while cap.GetNextPacketSize().unwrap() > 0 {
+                        let (mut d, mut f, mut fl) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                        cap.GetBuffer(&mut d, &mut f, &mut fl, None, None).unwrap();
+                        let mut p = Vec::new();
+                        front_pair(std::slice::from_raw_parts(d as *const f32, f as usize * c), c, &mut p);
+                        out.extend(p);
+                        cap.ReleaseBuffer(f).unwrap();
+                    };
+                    drain(&mut Vec::new());
+                    let mut got = Vec::new();
+                    for _ in 0..40 { std::thread::sleep(Duration::from_millis(10)); drain(&mut got); }
+                    let db = |g: f32| 20.0 * (got.iter().fold(0f32, |m, x| m.max(x.abs())) * g).log10();
+                    println!("{c} channels, session found {}, at {v}: raw peak {:.1} dBFS, given back {:.1} dBFS", ses.is_some(), db(1.0), db(session_gain()));
+                    assert!((db(session_gain()) + 20.0).abs() < 0.5);
+                }
+                if let Some(s) = &ses { s.SetMasterVolume(1.0, std::ptr::null()).unwrap(); }
+                drop(watch);
+                client.Stop().unwrap();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&wav);
+        }
+    }
+
+    #[test]
     fn stereo_is_finite_before_injection_and_measurement() {
         let mut output = vec![99.0];
-        clean_samples(&[0.5, f32::NAN, f32::INFINITY, -0.5, f32::NEG_INFINITY, 0.0], &mut output);
+        front_pair(&[0.5, f32::NAN, f32::INFINITY, -0.5, f32::NEG_INFINITY, 0.0], 2, &mut output);
         assert_eq!(output, [0.5, 0.0, 0.0, -0.5, 0.0, 0.0]);
         assert!(output.iter().all(|x| x.is_finite()));
     }

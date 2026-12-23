@@ -17,7 +17,7 @@ use crate::smtc::Smtc;
 
 const REDIRECT: &str = "http://127.0.0.1:8888/callback";
 const SCOPES: &str = "user-read-playback-state user-modify-playback-state \
-                      playlist-read-private playlist-read-collaborative user-library-read";
+                      playlist-read-private playlist-read-collaborative user-library-read user-library-modify";
 const API: &str = "https://api.spotify.com/v1";
 
 pub fn data_dir() -> PathBuf {
@@ -67,6 +67,7 @@ pub fn worker(rx: Receiver<String>) {
                     full |= cmd["full"].as_bool().unwrap_or(false);
                 }
                 "volume" => volume = cmd["percent"].as_i64(),
+                "boost" => station_boost(cmd["db"].as_f64().unwrap_or(0.0)),
                 _ => acted |= guarded(|| sp.handle(&cmd)),
             }
         }
@@ -106,7 +107,21 @@ pub struct Spotify {
     expires: Instant,
     /// Track URIs of the last "liked songs" list, to play it as a queue.
     liked: Vec<String>,
+    song: Song,
 }
+
+/// The current song as the Web API knows it (Windows' media controls give no URI): looked up
+/// once per song while the app is open, for the heart.
+#[derive(Default)]
+struct Song {
+    key: String,
+    uri: String,
+    liked: bool,
+    tries: u32,
+}
+
+/// Lookups per song: right after a skip the Web API may still be on the song before.
+const SONG_TRIES: u32 = 3;
 
 impl Spotify {
     pub fn new() -> Self {
@@ -126,6 +141,7 @@ impl Spotify {
             refresh: read("refresh_token.txt"),
             expires: Instant::now(),
             liked: Vec::new(),
+            song: Song::default(),
         }
     }
 
@@ -177,6 +193,26 @@ impl Spotify {
                 let on = self.call("GET", "/me/player", None)?["shuffle_state"].as_bool().unwrap_or(false);
                 self.call("PUT", &format!("/me/player/shuffle?state={}", !on), None).map(|_| ())
             }
+            "repeat" => {
+                let local = self.smtc.now().and_then(|n| n.repeat);
+                if let Some(mode) = local {
+                    if self.smtc.set_repeat(next_repeat(mode)) == Some(true) {
+                        return Ok(());
+                    }
+                }
+                let v = self.call("GET", "/me/player", None)?;
+                let next = next_repeat(v["repeat_state"].as_str().unwrap_or("off"));
+                self.call("PUT", &format!("/me/player/repeat?state={next}"), None).map(|_| ())
+            }
+            "seek" => {
+                let ms = cmd["ms"].as_f64().unwrap_or(0.0).max(0.0) as i64;
+                if self.smtc.seek(ms) == Some(true) {
+                    return Ok(());
+                }
+                self.call("PUT", &format!("/me/player/seek?position_ms={ms}"), None).map(|_| ())
+            }
+            "like" => self.like(),
+            "queue" => self.emit_queue(),
             "playlists" => self.emit_playlists(),
             "tracks" => self.emit_tracks(&s("context")),
             "search" => self.emit_search(&s("q")),
@@ -191,6 +227,60 @@ impl Spotify {
     fn volume(&mut self, v: i64) -> Result<(), String> {
         let v = v.clamp(0, 100);
         self.call("PUT", &format!("/me/player/volume?volume_percent={v}"), None).map(|_| ())
+    }
+
+    /// Look the current song up (URI, already liked?). False: not known, or the Web API is on another song.
+    fn find_song(&mut self, key: &str, title: &str, duration_ms: i64) -> Result<bool, String> {
+        let p = self.call("GET", "/me/player", None)?;
+        let item = &p["item"];
+        let uri = item["uri"].as_str().unwrap_or("");
+        if !uri.starts_with("spotify:track:") || !same_song(item, title, duration_ms) {
+            return Ok(false); // a local file and a podcast have no heart
+        }
+        let v = self.call("GET", &format!("/me/library/contains?uris={}", enc(uri)), None)?;
+        self.song = Song { key: key.into(), uri: uri.into(), liked: v[0].as_bool().unwrap_or(false), tries: 0 };
+        Ok(true)
+    }
+
+    fn emit_song(&self, title: &str) {
+        emit("spotify:song", &json!({ "title": title, "liked": self.song.liked }).to_string());
+    }
+
+    /// Add the current song to the liked ones, or take it out.
+    fn like(&mut self) -> Result<(), String> {
+        let n = self.smtc.now().ok_or("Aucun appareil: ouvre Spotify sur ton PC")?;
+        let key = song_key(&n.title, &n.artist);
+        if (self.song.key != key || self.song.uri.is_empty()) && !self.find_song(&key, &n.title, n.duration_ms)? {
+            return Err("Titre pas reconnu par Spotify, réessaie".into());
+        }
+        let method = if self.song.liked { "DELETE" } else { "PUT" };
+        let done = match self.raw(method, &format!("/me/library?uris={}", enc(&self.song.uri)), None) {
+            // linked before v1.3.0: that link does not allow changing the library
+            Ok((403, _)) => Err("Relie ton compte à nouveau : Paramètres > Compte Spotify".into()),
+            Ok((status, v)) => check(status, v).map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if done.is_ok() {
+            self.song.liked = !self.song.liked;
+        }
+        self.emit_song(&n.title); // on a failure, the app puts its heart back
+        done
+    }
+
+    /// The song playing, then what comes next (Spotify gives about 20 of them).
+    fn emit_queue(&mut self) -> Result<(), String> {
+        let v = self.call("GET", "/me/player/queue", None)?;
+        let row = |t: &Value, now: bool| {
+            let sub = if t["artists"].is_array() { join_names(&t["artists"]) } else { t["show"]["name"].as_str().unwrap_or("").to_string() };
+            json!({ "name": t["name"], "sub": sub, "now": now })
+        };
+        let mut items = Vec::new();
+        if v["currently_playing"]["name"].is_string() {
+            items.push(row(&v["currently_playing"], true));
+        }
+        items.extend(v["queue"].as_array().into_iter().flatten().filter(|t| t["name"].is_string()).map(|t| row(t, false)));
+        emit("spotify:list", &json!({ "kind": "queue", "items": items }).to_string());
+        Ok(())
     }
 
     fn logged_in(&self) -> bool {
@@ -230,7 +320,7 @@ impl Spotify {
             .map_err(|e| format!("navigateur: {e}"))?;
         emit("spotify:error", r#"{"message":"Continue dans le navigateur (Alt+Tab)"}"#);
 
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(if self.client_id.is_empty() { 600 } else { 180 });
         let code = loop {
             if Instant::now() > deadline {
                 return Err("connexion expirée".into());
@@ -283,7 +373,10 @@ impl Spotify {
             ("client_id", id.as_str()),
             ("code_verifier", verifier.as_str()),
         ];
-        self.token_request(&form)
+        self.token_request(&form)?;
+        self.song = Song::default(); // the new link may allow more: the heart is looked up again
+        emit("spotify:error", r#"{"message":"Compte relié"}"#);
+        Ok(())
     }
 
     fn token_request(&mut self, form: &[(&str, &str)]) -> Result<(), String> {
@@ -350,6 +443,7 @@ impl Spotify {
             ("PUT", Some(b)) => self.agent.put(&url).header("Authorization", &auth)
                 .header("Content-Type", "application/json").send(b.to_string()),
             ("PUT", None) => self.agent.put(&url).header("Authorization", &auth).send_empty(),
+            ("DELETE", _) => self.agent.delete(&url).header("Authorization", &auth).call(),
             (_, Some(b)) => self.agent.post(&url).header("Authorization", &auth)
                 .header("Content-Type", "application/json").send(b.to_string()),
             (_, None) => self.agent.post(&url).header("Authorization", &auth).send_empty(),
@@ -390,7 +484,8 @@ impl Spotify {
             "routed": routed == Some(true),
             "spotify": false,
         });
-        if let Some(n) = self.smtc.now() {
+        let now = self.smtc.now();
+        if let Some(n) = &now {
             st["spotify"] = json!(true);
             st["playing"] = json!(n.playing);
             st["title"] = json!(n.title);
@@ -399,6 +494,7 @@ impl Spotify {
             st["progress_ms"] = json!(n.progress_ms);
             st["duration_ms"] = json!(n.duration_ms);
             st["shuffle"] = json!(n.shuffle.unwrap_or(false));
+            st["repeat_mode"] = json!(n.repeat.unwrap_or("off"));
         }
         if full && self.logged_in() {
             if let Ok(p) = self.call("GET", "/me/player", None) {
@@ -406,9 +502,27 @@ impl Spotify {
                 if let Some(sh) = p["shuffle_state"].as_bool() {
                     st["shuffle"] = json!(sh);
                 }
+                if let Some(r) = p["repeat_state"].as_str() {
+                    st["repeat_mode"] = json!(r);
+                }
             }
         }
         emit("spotify:state", &st.to_string());
+        // the heart, after the state so nothing waits for it; its errors stay silent (it is just not shown)
+        if let Some(n) = now.filter(|n| self.logged_in() && !n.title.is_empty()) {
+            let key = song_key(&n.title, &n.artist);
+            if self.song.key != key {
+                self.song = Song { key: key.clone(), ..Song::default() };
+            }
+            if self.song.uri.is_empty() && self.song.tries < SONG_TRIES {
+                self.song.tries += 1;
+                let _ = self.find_song(&key, &n.title, n.duration_ms);
+            }
+            if !self.song.uri.is_empty() && (full || self.song.tries == 0) {
+                self.song.tries = SONG_TRIES; // said once per song, and when the app opens
+                self.emit_song(&n.title);
+            }
+        }
         Ok(())
     }
 
@@ -478,6 +592,28 @@ extern "system" {
     fn GetModuleHandleExW(flags: u32, addr: *const u16, out: *mut *mut c_void) -> i32;
     fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, len: u32) -> u32;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+/// The station's boost (app settings), in dB: vi_radio's own output gain, in thousandths.
+fn station_boost(db: f64) {
+    let name: Vec<u16> = "vi_radio.asi".encode_utf16().chain([0]).collect();
+    unsafe {
+        let m = GetModuleHandleW(name.as_ptr());
+        if m.is_null() {
+            return;
+        }
+        let f = GetProcAddress(m, b"vi_inject_gain\0".as_ptr());
+        if f.is_null() {
+            return;
+        }
+        let f: unsafe extern "system" fn(*const u64) -> u32 = std::mem::transmute(f);
+        f(&boost_thousandths(db));
+    }
+}
+
+fn boost_thousandths(db: f64) -> u64 {
+    let db = if db.is_finite() { db.clamp(0.0, 12.0) } else { 0.0 };
+    (1000.0 * 10f64.powf(db / 20.0)).round() as u64
 }
 
 /// Does the game carry Spotify right now? Asks the bundled, patched vi_radio.asi
@@ -564,6 +700,25 @@ fn check(status: u16, v: Value) -> Result<Value, String> {
         // you follow but don't own can't be read.
         403 => Err("Refusé: Premium requis ou playlist d'un autre compte".into()),
         _ => Err(format!("Spotify {status}: {}", v["error"]["message"].as_str().unwrap_or("erreur"))),
+    }
+}
+
+fn song_key(title: &str, artist: &str) -> String {
+    format!("{title}\u{1}{artist}")
+}
+
+/// Is the Web API's song the one Windows shows? Same title, or same length (titles can be translated).
+fn same_song(item: &Value, title: &str, duration_ms: i64) -> bool {
+    item["name"].as_str() == Some(title)
+        || (duration_ms > 0 && item["duration_ms"].as_i64().is_some_and(|d| (d - duration_ms).abs() <= 1000))
+}
+
+/// The repeat button's order, as in Spotify: off, the playlist, the song.
+fn next_repeat(mode: &str) -> &'static str {
+    match mode {
+        "off" => "context",
+        "context" => "track",
+        _ => "off",
     }
 }
 
@@ -678,6 +833,22 @@ fn dec(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_order_and_song_match() {
+        assert_eq!(["off", "context", "track"].map(next_repeat), ["context", "track", "off"]);
+        let item = json!({ "name": "One More Time", "duration_ms": 320_357 });
+        assert!(same_song(&item, "One More Time", 0));
+        assert!(same_song(&item, "Encore une fois", 320_000));
+        assert!(!same_song(&item, "Aerodynamic", 212_000) && !same_song(&Value::Null, "x", 0));
+    }
+
+    #[test]
+    fn station_boost_in_thousandths() {
+        assert_eq!(boost_thousandths(0.0), 1000);
+        assert_eq!(boost_thousandths(6.0), 1995);
+        assert_eq!((boost_thousandths(-20.0), boost_thousandths(99.0), boost_thousandths(f64::NAN)), (1000, 3981, 1000));
+    }
 
     #[test]
     fn callback_and_encoding() {

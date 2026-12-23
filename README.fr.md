@@ -14,7 +14,7 @@
 
 ## Ce que fait le mod
 
-- **Une appli dans le téléphone** (tuile *Spotify*, ou **F8** n'importe quand) : pochette, titre, progression,
+- **Une appli dans le téléphone** (tuile *Spotify* du téléphone) : pochette, titre, progression,
   lecture/pause, précédent/suivant, aléatoire, volume — avec l'appli Spotify ouverte sur ton PC.
 - **Ta bibliothèque** (titres likés, playlists) et **la recherche** (les 10 meilleurs titres ; un titre se lance et
   la musique continue avec son album), une fois ton compte relié.
@@ -24,7 +24,8 @@
   perso à pied). Elle démarre quand tu te branches, se met en pause quand tu débranches, et ne sort jamais toute
   seule des haut-parleurs du PC.
 
-L'appli en jeu est en français.
+L'appli en jeu est en **anglais ou en français** : choisis avec l'écrou (en haut à droite du lecteur) → **Paramètres** → **Langue**.
+**Paramètres** a aussi **Bloquer les touches du jeu** (oui par défaut, voir « Si ça ne marche pas »). Les choix sont gardés d'une partie à l'autre.
 
 | Lecteur | Bibliothèque | Recherche | Résultats | Playlist |
 |---|---|---|---|---|
@@ -32,9 +33,11 @@ L'appli en jeu est en français.
 
 ## Prérequis
 
-- **GTA VI, build Xbox 1.0.2.1**, qui tourne déjà sous Windows avec [VODKA](https://github.com/skuza-oss/vodka) 0.6.3
-  (le dossier où se trouve `vodka.exe`). Les fichiers VISE du paquet sont faits pour **cette build uniquement**.
-  Ce mod n'explique pas et ne fournit pas de quoi faire tourner le jeu.
+- **GTA VI, build Xbox 1.0.2.1**, qui tourne déjà sous Windows avec VODKA (by skuza)
+  (le dossier où se trouve `vodka.exe`). Ce mod n'explique pas et ne fournit pas de quoi faire tourner le jeu.
+- **[VISE](https://github.com/letilav0/VISE/releases/latest) 0.8.0 ou plus récent**, le chargeur de mods officiel (gratuit, MIT). Il n'est **pas dans le paquet principal** :
+  tu l'installes et le mets à jour toi-même (étape 2), et sa mise à jour ne touche pas à ce mod. Le paquet `with-VISE-0.9.8` le contient déjà. La v1.3.0 a été testée avec
+  VISE 0.8.0 à 0.9.8 ; le VISE le plus récent est conseillé, surtout avec une manette PlayStation.
 - **Windows 10 ou 11**, 64 bits, internet.
 - **L'appli Spotify pour PC** et un compte **Spotify Premium** (Spotify ne laisse piloter la lecture qu'aux comptes
   Premium).
@@ -46,19 +49,33 @@ L'appli en jeu est en français.
 ## Installer
 
 1. **Ferme le jeu.** Conseillé : travaille dans une **copie** de ton dossier VODKA et garde tes sauvegardes de côté.
-2. Télécharge **`SpotifyAppMod-v1.0.0-windows.zip`** dans les [Releases](../../releases/latest).
-   *Vérification facultative* : `Get-FileHash .\SpotifyAppMod-v1.0.0-windows.zip` dans PowerShell doit donner la valeur
+2. **Installe VISE** : télécharge `VISE-Runner-Bundle-…-windows-x64.zip` dans ses [Releases](https://github.com/letilav0/VISE/releases/latest), extrais **tout** le
+   zip, double-clique sur **`Install-VISE.cmd`** et choisis le dossier où se trouve `vodka.exe`. Tu as déjà VISE 0.8.0
+   ou plus récent : passe à la suite.
+   **Plus simple pour une première installation** : saute cette étape et prends **`SpotifyAppMod-v1.3.0-with-VISE-0.9.8.zip`**
+   à l'étape 3 : il contient le VISE 0.9.8 officiel (chargeur, moteur de scripts et pont ViceHook, sans Kerosene ni menu).
+   Tu as déjà VISE avec un `vise.ini` que tu as modifié ? Ne remplace pas ce fichier à l'étape 5.
+   **Alerte antivirus ?** Windows Defender signale d'anciennes versions de VISE, dont la 0.9.5 (`vise-luau.asi`), et plus aucun mod à script ne se charge. L'auteur de VISE parle d'un faux positif ([suivi de VISE](https://github.com/letilav0/VISE/issues)). Prends VISE uniquement sur sa page officielle.
+   **Tu avais la v1.0.0 de ce mod ?** Fais aussi cette étape : la v1.0.0 venait avec son propre VISE modifié, que cette
+   version n'utilise plus.
+3. Télécharge **`SpotifyAppMod-v1.3.0-windows.zip`** (ou celui `with-VISE-0.9.8`, voir l'étape 2) dans les [Releases](../../releases/latest).
+   *Vérification facultative* : `Get-FileHash .\SpotifyAppMod-v1.3.0-windows.zip` dans PowerShell doit donner la valeur
    de `SHA256SUMS.txt`.
-3. Clic droit sur le zip → **Extraire tout**.
-4. Ouvre le dossier **`mod-files`**, sélectionne tout (**Ctrl+A**) et glisse-le **dans le dossier où se trouve
-   `vodka.exe`** (au même niveau). Si Windows demande de remplacer des fichiers dans `plugins`, `scripts` ou
-   `profiles` : **Remplacer**. Si tu avais déjà un autre `xinput1_4.dll` (autre mod) : copie-le ailleurs avant.
+4. Clic droit sur le zip → **Extraire tout**.
+5. Ouvre le dossier **`mod-files`**, sélectionne tout (**Ctrl+A**) et glisse-le **dans le dossier où se trouve
+   `vodka.exe`** (au même niveau, pas dans un sous-dossier). Si Windows demande de remplacer des fichiers :
+   **Remplacer**.
+   **Quel `vodka.exe` ?** Celui que ton lanceur démarre vraiment (l'Americas Launcher garde ses propres copies de VODKA).
+   Pour le trouver : lance le jeu, ouvre le **Gestionnaire des tâches → Détails**, clic droit sur **`vodka.exe`** →
+   **Ouvrir l'emplacement du fichier**. Ferme ensuite le jeu et mets VISE et le mod **là**, pas dans le dossier `mods`
+   du lanceur : VISE ne lit que les dossiers `plugins\` et `scripts\` à côté de `vodka.exe`. Si le lanceur met à jour ou
+   recompile VODKA, revérifie.
 
    ```
    vodka.exe              (déjà là)
-   xinput1_4.dll  vise_core.dll  vise.ini  profiles\     <- VISE, le chargeur de mods
-   plugins\  spotify_phone.asi  vi_radio.asi  vi_radio.toml  vise-luau.asi
-   scripts\  spotify_phone.luau  spotify_phone\  lib\
+   xinput1_4.dll  vise_core.dll  vise.ini …     <- VISE, de l'étape 2
+   plugins\  spotify_phone.asi  vi_radio.asi  vi_radio.toml
+   scripts\  spotify_phone.luau  spotify_phone\
    licenses\
    ```
    Garde `plugins\vi_radio.toml` (`auto_update = off`) : sans lui, vi_radio se remet tout seul à la version
@@ -84,34 +101,48 @@ L'appli en jeu est en français.
 
 | | Clavier | Manette |
 |---|---|---|
-| Ouvrir / fermer l'appli | **F8**, ou la tuile du téléphone | tuile du téléphone |
-| Lecteur : choisir un bouton | ← → | croix ← → |
+| Ouvrir / fermer l'appli | la tuile *Spotify* du téléphone ; Retour arrière sur le lecteur la ferme | la tuile ; B la ferme |
+| Lecteur : choisir un bouton (ça tourne en boucle) | ← → | croix ← → |
 | Lecteur : volume | ↑ ↓ | croix ↑ ↓ |
+| Cœur : liker / retirer ; répéter : playlist, titre, non | Entrée | A |
+| Avancer dans le morceau : choisis la barre, puis | Entrée, ← → (10 s chacun), Entrée pour finir | A, croix ← →, A ou B pour finir |
+| File d'attente (à regarder) | ↑ ↓, Retour arrière pour quitter | croix ↑ ↓, B |
 | Valider / retour | Entrée / Retour arrière ou Échap | A / B |
+| Paramètres (écrou) | ← depuis aléatoire mène à l'écrou, puis Entrée | croix ←, puis A |
 | Recherche : taper | lettres, chiffres, Espace · Retour arrière efface · Entrée cherche · Échap sort | clavier à l'écran : A tape, X efface, Y cherche, B sort |
 
-Boutons du lecteur, de gauche à droite : aléatoire, précédent, lecture/pause, suivant, **Bibliothèque**.
+Boutons du lecteur, de gauche à droite : aléatoire, précédent, lecture/pause, suivant, répéter, **Bibliothèque**, **file d'attente**, cœur, barre de progression, puis l'**écrou** (en haut à droite).
 Bibliothèque : **Rechercher** (1re ligne), tes **titres likés**, puis **tes playlists**.
 
 ## Si ça ne marche pas
 
 | Ce que tu vois | À faire |
 |---|---|
-| Pas d'appli dans le téléphone | Les fichiers ne sont pas à côté de `vodka.exe` (étape 4). Lis `vise.log` à côté de `vodka.exe`. |
+| Tous les mods ont disparu, pas d'appli, après une alerte antivirus | Voir **Alerte antivirus ?** à l'étape 2 : l'antivirus a retiré `plugins\vise-luau.asi` de VISE. |
+| Pas d'appli dans le téléphone | VISE n'est pas installé, est plus ancien que la 0.8.0, ou les fichiers ne sont pas à côté de `vodka.exe` (étapes 2 et 5). Lis `vise.log` à côté de `vodka.exe`. |
+| L'appli s'affiche à plat par-dessus le jeu, pas sur le téléphone 3D | Le mod n'a pas trouvé l'écran du téléphone à temps. Referme et rouvre le téléphone ; cherche `phone screen` dans `vise.log`. |
+| Le cœur affiche « Relie ton compte à nouveau » | Les comptes reliés avant la v1.3.0 n'autorisaient pas à changer tes titres likés. Écrou → **Paramètres** → **Compte Spotify** : Entrée / A, puis accepte dans le navigateur. Une seule fois. |
 | « Lance Spotify sur ton PC » | Ouvre l'appli Spotify sur le PC. |
-| « Mets tes écouteurs… » sans fin | Tu n'es pas sur la station Spotify, ou un autre mod de station (YouTube APP MOD) est installé. |
+| **Entrée / A sur lecture ne fait rien**, « Mets tes écouteurs ou la radio sur Spotify » | C'est voulu : la musique ne passe que par le jeu. Écouteurs à pied, ou autoradio, sur la station **Spotify** de la roue des radios, puis relance la lecture. Si ça ne joue toujours pas : Spotify ouvert avec un morceau chargé, compte Premium. |
+| « Mets tes écouteurs : radio > Spotify » sans fin | Tu n'es pas sur la station Spotify, ou un autre mod de station (YouTube APP MOD) est installé. |
+| Un autre mod qui lit les touches (un menu, une touche pour quitter…) marche mal avec celui-ci | Écrou → **Paramètres** → **Bloquer les touches du jeu** : **Non**. Le mod ne touche alors jamais à la façon dont le lanceur lit le clavier et les manettes (ton perso peut bouger pendant que tu tapes une recherche). |
+| Pas d'appli avec l'Americas Launcher | Les fichiers ne sont pas à côté du `vodka.exe` qu'il démarre : voir l'étape 5 (**Quel `vodka.exe` ?**). |
 | La page locale refuse la liaison | La Redirect URI doit être exactement `http://127.0.0.1:8888/callback`, avec *Web API* coché. |
+| **La station est trop faible** | Dans l'ordre : 1. Volume de Spotify à 100 % (↑ dans l'appli, ou le curseur de Spotify sur le PC) : même à 70 % la station est nettement plus faible. 2. Le jeu à 100 % dans le mélangeur de volume de Windows, et le volume de la radio monté dans les réglages audio du jeu. 3. Dans les paramètres de Spotify, *Normaliser le volume* activé. 4. Toujours faible : écrou → **Paramètres** → **Volume de la station** : +3, +6 ou +9 dB. |
 | La musique change mais pas de son en jeu | Regarde `plugins\vi_radio.log` ; `vi_radio.toml` doit toujours être là. |
 
-Limites connues : 50 playlists / 50 titres / 10 résultats de recherche ; les playlists que tu suis sans en être
+Limites connues : les touches sont cachées au jeu avec les lanceurs qui les lisent comme VODKA (avec un autre, ton
+perso peut bouger pendant que tu tapes) ; **manettes PlayStation (DualSense, DualShock 4)** : VODKA les lit à sa façon, le
+jeu voit donc aussi leurs boutons : B ferme l'appli au lieu de revenir d'une page ; l'appli ne voit la manette que si
+VISE sait la lire (VISE 0.9.5 l'a ajouté sous VODKA). **Les manettes PlayStation ne sont pas encore confirmées : dis-nous en commentaire si ça marche chez toi.** ; 50 playlists / 50 titres / 10 résultats de recherche ; les playlists que tu suis sans en être
 propriétaire ne s'ouvrent plus (règle Spotify depuis février 2026) ; la recherche tape a-z, 0-9 et espace
 (*beyonce* trouve Beyoncé).
 
 ## Désinstaller
 
 Jeu fermé, supprime à côté de `vodka.exe` : `plugins\spotify_phone.asi`, `plugins\vi_radio.*`,
-`scripts\spotify_phone.luau` et `scripts\spotify_phone\`. S'il ne reste aucun autre mod VISE, supprime aussi
-`xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `vise.log`, `profiles\`, `plugins\vise-luau.asi`, `scripts\lib\`.
+`scripts\spotify_phone.luau` et `scripts\spotify_phone\`. VISE reste pour tes autres mods ; pour
+l'enlever aussi : `Install-VISE.cmd /uninstall "<dossier de vodka.exe>"`.
 La liaison : supprime `%APPDATA%\gta6-spotify-phone\`, retire l'accès de l'appli sur
 [spotify.com/account/apps](https://www.spotify.com/account/apps/), et supprime ton appli développeur.
 
@@ -124,7 +155,7 @@ La liaison : supprime `%APPDATA%\gta6-spotify-phone\`, retire l'accès de l'appl
   navigateur (OAuth avec PKCE) et **ton propre** Client ID : ce dépôt n'en contient aucun.
 - **Réseau**, et rien d'autre :
   - `https://accounts.spotify.com` (connexion, renouvellement du jeton) et `https://api.spotify.com/v1`
-    (bibliothèque, recherche, volume, lancer un titre) ;
+    (bibliothèque, recherche, volume, lancer un titre, liker, file d'attente) ;
   - `http://127.0.0.1:8888` — une page locale sur ton PC, seulement pendant la liaison (10 minutes au plus),
     ouverte dans ton navigateur par défaut ;
   - la mise à jour de vi_radio (releases GitHub de c4k3ss) seulement si tu supprimes `vi_radio.toml`.
@@ -132,8 +163,10 @@ La liaison : supprime `%APPDATA%\gta6-spotify-phone\`, retire l'accès de l'appl
 - **Fichiers écrits** : `%APPDATA%\gta6-spotify-phone\` (`client_id.txt`, `refresh_token.txt`) ;
   `scripts\spotify_phone\` (une copie de la police Segoe UI de Windows, jusqu'à 100 pochettes) ;
   `plugins\vi_radio.log` et quelques petits fichiers d'état à côté.
-- **Dans le processus du jeu** : VISE charge le mod et dessine sur l'écran du téléphone (en mémoire, les fichiers du
-  jeu ne sont jamais modifiés). vi_radio capte **seulement le son de l'appli Spotify** (boucle locale Windows par
+- **Dans le processus du jeu** (en mémoire seulement, les fichiers du jeu ne sont jamais modifiés) : VISE charge le mod.
+  `spotify_phone.asi` surveille les appels graphiques (Direct3D 12) qui créent l'écran du téléphone et y affiche l'image de
+  l'appli ; quand l'appli est ouverte, il cache au jeu les touches qu'elle utilise. Les touches ne sont ni enregistrées
+  ni envoyées. L'image et le filtre s'arrêtent quand l'appli se ferme (code : `src/phone/`). vi_radio capte **seulement le son de l'appli Spotify** (boucle locale Windows par
   processus), le joue par la radio du jeu, et baisse presque à zéro le volume de Spotify pendant que la station
   joue. Rien n'est enregistré sur le disque.
 
@@ -156,10 +189,11 @@ Rust (rustup) et Visual Studio 2022 Build Tools (C++).
 ```powershell
 cargo build --release                 # target\release\spotify_phone.dll -> plugins\spotify_phone.asi
 cd vi_radio\asi; cargo build --release  # rustc 1.100.1 (imposé) -> vi_radio.dll -> plugins\vi_radio.asi
-cargo test                            # tests unitaires + le script Luau compile
+cargo test                            # tests unitaires + l'appli Luau exécutée contre un faux VISE
 ```
 
-VISE : voir [vise/README.md](vise/README.md).
+`cargo test --release --test real_vise -- --ignored` fait tourner le mod dans le vrai moteur de scripts de VISE
+(`VISE_SDK` = un VISE Developer SDK extrait).
 
 ## Crédits
 

@@ -9,6 +9,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 use windows::Storage::Streams::DataReader;
 
 /// Covers kept on disk; older ones are deleted.
@@ -23,6 +24,8 @@ pub struct Now {
     pub progress_ms: i64,
     pub duration_ms: i64,
     pub shuffle: Option<bool>,
+    /// "off", "context" (the playlist) or "track", the Web API's words.
+    pub repeat: Option<&'static str>,
     /// Path relative to the scripts folder, "" when there is no cover.
     pub cover: String,
 }
@@ -153,6 +156,11 @@ impl Smtc {
         let info = s.GetPlaybackInfo().ok()?;
         let playing = info.PlaybackStatus().ok() == Some(Status::Playing);
         let shuffle = info.IsShuffleActive().ok().and_then(|r| r.Value().ok());
+        let repeat = info.AutoRepeatMode().ok().and_then(|r| r.Value().ok()).map(|r| match r {
+            Repeat::Track => "track",
+            Repeat::List => "context",
+            _ => "off",
+        });
         let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
         let title = props.Title().map(|t| t.to_string()).unwrap_or_default();
         let artist = props.Artist().map(|t| t.to_string()).unwrap_or_default();
@@ -175,7 +183,7 @@ impl Smtc {
             self.song_key = key;
             self.cover = save_cover(&props, &self.song_key).unwrap_or_default();
         }
-        Some(Now { playing, title, artist, progress_ms, duration_ms, shuffle, cover: self.cover.clone() })
+        Some(Now { playing, title, artist, progress_ms, duration_ms, shuffle, repeat, cover: self.cover.clone() })
     }
 
     /// Each returns None when Spotify is not running, else whether Spotify accepted.
@@ -193,6 +201,17 @@ impl Smtc {
     }
     pub fn set_shuffle(&mut self, on: bool) -> Option<bool> {
         self.session()?.TryChangeShuffleActiveAsync(on).ok()?.join().ok()
+    }
+    pub fn set_repeat(&mut self, mode: &str) -> Option<bool> {
+        let mode = match mode {
+            "track" => Repeat::Track,
+            "context" => Repeat::List,
+            _ => Repeat::None,
+        };
+        self.session()?.TryChangeAutoRepeatModeAsync(mode).ok()?.join().ok()
+    }
+    pub fn seek(&mut self, ms: i64) -> Option<bool> {
+        self.session()?.TryChangePlaybackPositionAsync(ms * 10_000).ok()?.join().ok()
     }
 }
 
@@ -269,10 +288,13 @@ mod tests {
         let mut s = Smtc::default();
         match s.now() {
             Some(n) => println!(
-                "spotify: playing={} title={:?} artist={:?} {}/{} ms shuffle={:?} cover={:?} in {:?}",
-                n.playing, n.title, n.artist, n.progress_ms, n.duration_ms, n.shuffle, n.cover, t.elapsed()
+                "spotify: playing={} title={:?} artist={:?} {}/{} ms shuffle={:?} repeat={:?} cover={:?} in {:?}",
+                n.playing, n.title, n.artist, n.progress_ms, n.duration_ms, n.shuffle, n.repeat, n.cover, t.elapsed()
             ),
             None => println!("spotify not running (no media session) in {:?}", t.elapsed()),
+        }
+        if let Some(c) = s.session().and_then(|s| s.GetPlaybackInfo().ok()?.Controls().ok()) {
+            println!("spotify allows: repeat={:?} seek={:?}", c.IsRepeatEnabled(), c.IsPlaybackPositionEnabled());
         }
         let t = std::time::Instant::now();
         let _ = s.now();

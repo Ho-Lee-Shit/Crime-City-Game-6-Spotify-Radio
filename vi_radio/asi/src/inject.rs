@@ -60,7 +60,10 @@ const HIGH: u32 = 14400;                 // more than 300 ms queued: drop back t
 pub const V_LOW: f32 = 0.0001;           // Spotify's session volume while it plays through the game (-80 dB)
 const HOLD: Duration = Duration::from_millis(700); // after lowering a playing Spotify: Windows ramps it, don't feed meanwhile
 const HOLD_PAUSED: Duration = Duration::from_millis(150); // lowered while paused: nothing to ramp
-const PEAK_MAX: f32 = 2.0;               // a compensated packet louder than this = the volume is not where we think
+/// A compensated packet louder than this (+18 dB) = Spotify's volume is not where we think (its lowest mixer step, 1%, is
+/// already +40 dB). It was 2.0: with the 7.1 capture (beat.rs CH) hot songs come at their real level and tripped it again
+/// and again, the music cutting out (upstream issue #32, fixed the same way in v0.3.4-rc.1).
+const PEAK_MAX: f32 = 8.0;
 const OUT_LATENCY: f64 = 0.03;           // the game's mix -> speakers (guess), for the dance clock
 
 /// The hook is in (vtable slot points at us).
@@ -260,7 +263,8 @@ pub fn take_volume_event() -> Option<bool> {
 pub fn volume_gen() -> u32 { VOL_GEN.load(Ordering::Relaxed) }
 
 /// Multiply captured samples by this (1/V_LOW while Spotify is lowered).
-pub fn capture_gain() -> f32 { f(&COMP) }
+/// Times what the capture's own audio session takes off (the game's volume in Windows' mixer, beat::session_gain).
+pub fn capture_gain() -> f32 { f(&COMP) * crate::beat::session_gain() }
 
 /// Our station's sound id as the game has it now (0xffff = none yet; 0x10000 = hook not in).
 pub fn sound_id() -> u32 {
@@ -281,10 +285,9 @@ pub fn delay_s() -> f64 {
 pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
     if now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) { return; }
-    let comp = f(&COMP);
+    let comp = capture_gain();
     if let Some(d) = data {
-        let peak = d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp;
-        if peak > PEAK_MAX {
+        if too_loud(d, comp) {
             // the volume is ramping (or someone raised Spotify): this would be painfully loud; hold a bit
             GATED.fetch_add(1, Ordering::Relaxed);
             HOLD_UNTIL.store((now + 0.3).to_bits(), Ordering::Relaxed);
@@ -302,6 +305,16 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     }
     W.store(w, Ordering::Release);
 }
+
+/// A boosted sample kept under full scale: as it is up to 0.7 (-3 dB), then bent toward 1 instead of clipped.
+fn soft_limit(x: f32) -> f32 {
+    const K: f32 = 0.7;
+    let a = x.abs();
+    if a <= K { x } else { (K + (1.0 - K) * ((a - K) / (1.0 - K)).tanh()).copysign(x) }
+}
+
+/// A captured packet that, given `comp`, would be far too loud to be a song (PEAK_MAX).
+fn too_loud(d: &[f32], comp: f32) -> bool { d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp > PEAK_MAX }
 
 /// Build the 256-frame block for one tick from the ring (or silence).
 unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
@@ -331,7 +344,8 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         for k in 0..FRAMES {
             let gk = g0 + dg * k as f32;
             let at = ((r as usize + k) & (NFR - 1)) * 2;
-            let (l, rr) = (f32::from_bits(RING[at].load(Ordering::Relaxed)) * gk, f32::from_bits(RING[at + 1].load(Ordering::Relaxed)) * gk);
+            let (mut l, mut rr) = (f32::from_bits(RING[at].load(Ordering::Relaxed)) * gk, f32::from_bits(RING[at + 1].load(Ordering::Relaxed)) * gk);
+            if g > 1.0 { (l, rr) = (soft_limit(l), soft_limit(rr)); } // the phone app's station boost
             blk[k] = l; blk[FRAMES + k] = rr; blk[2 * FRAMES + k] = (l + rr) * 0.5;
         }
         r = r.wrapping_add(FRAMES as u32);
@@ -727,6 +741,27 @@ fn parse_saved(t: &str) -> (f32, bool) {
 #[cfg(test)]
 mod tests {
     use super::{parse_saved, saved_owner};
+
+    #[test]
+    fn a_boosted_song_stays_under_full_scale() {
+        use super::soft_limit;
+        assert_eq!((soft_limit(0.5), soft_limit(-0.7)), (0.5, -0.7));
+        let mut last = 0.7;
+        for k in 71..400 {
+            let y = soft_limit(k as f32 / 100.0);
+            assert!(y >= last && y <= 1.0 && soft_limit(-(k as f32) / 100.0) == -y);
+            last = y;
+        }
+    }
+
+    #[test]
+    fn loud_songs_pass_and_a_wrong_volume_is_held() {
+        let comp = 1.0 / super::V_LOW;
+        let packet = |peak: f32, vol: f32| [0.1 * vol, -peak * vol];
+        assert!(!super::too_loud(&packet(1.0, super::V_LOW), comp));
+        assert!(!super::too_loud(&packet(5.0, super::V_LOW), comp), "a hot song (equalizer, normalization off)");
+        assert!(super::too_loud(&packet(0.5, 0.01), comp), "Spotify raised to 1% in the mixer");
+    }
 
     #[test]
     fn overlap_episodes_are_logged() {
