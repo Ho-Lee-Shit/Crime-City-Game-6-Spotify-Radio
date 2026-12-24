@@ -24,6 +24,8 @@ A unified source release that puts **Spotify in the game's phone** and on the **
 
 The in-game phone app is available in **English or French** (gear → **Settings** → **Language**). The local browser setup page at `http://127.0.0.1:8888` is **English**.
 
+Under **Station volume**, **Settings** has two independent dynamic bass controls: **Bass boost · Car audio** and **Bass boost · Headphones / earbuds**. Each cycles through Off and +2 to +12 dB in 2 dB steps and is saved between games alongside Station volume. The car curve applies while the player is in a vehicle; otherwise the headphones/earbuds curve applies. Both are bypassed at Off.
+
 ## Project history and included fixes
 
 The original **vi_radio** is by [c4k3ss](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) (MIT). **LimPack** built the in-phone Spotify app, the VISE integration and scripts, the phone-aware radio engine and the quiet-station audio fixes, and released them as [Spotify APP MOD v1.3.0](https://github.com/LimPack1/Spotify-app-mod-GTVI) (MIT). Version **0.5.0** merges that complete v1.3.0 tree with the earlier Crime City Game 6 Spotify Radio fork v0.4.x.
@@ -44,7 +46,7 @@ The original **vi_radio** is by [c4k3ss](https://github.com/c4k3ss/GTA-VI-Spotif
 
 ### Intentionally not carried over
 
-The earlier standalone v0.4.x build also added a separate car EQ, bass/treble shelves and gain, a `-100 dB` direct-output change, and streamed-song loudness boosting. Those are **not** in 0.5.0. In particular, `car_compensation`, `car_gain_db`, `car_bass_db`, `car_treble_db` and `verbose_log` from the old example config are not settings of v0.5.0. Audio comes from LimPack's unchanged path; `car_audio.rs` is not included.
+The earlier standalone v0.4.x build also added a separate fixed car EQ, bass/treble shelves and gain, a `-100 dB` direct-output change, and streamed-song loudness boosting. Those fixed effects are **not** carried over. In particular, `car_compensation`, `car_gain_db`, `car_bass_db`, `car_treble_db` and `verbose_log` from the old example config are not settings of this build; `car_audio.rs` is not included. The only bass effect is the opt-in, per-route phone control described above, and Off is an exact bypass.
 
 ### Updater
 
@@ -108,7 +110,7 @@ Open Spotify on the PC, then in game open the phone's *Spotify* tile → **Libra
 | Settings gear | ← from shuffle wraps to gear, Enter | D-pad ←, then A |
 | Search | letters/digits/Space, Backspace, Enter searches, Esc leaves | on-screen keyboard: A types, X erases, Y searches, B leaves |
 
-The Settings gear controls app language, whether the app withholds its keys from the game, Spotify account re-linking and station volume. Settings include **Language** (English/French), **Keep keys from the game**, **Spotify account**, and **Station volume** (Normal, +3, +6, +9 dB).
+The Settings gear controls app language, whether the app withholds its keys from the game, Spotify account re-linking, station volume and bass boost. Settings include **Language** (English/French), **Keep keys from the game**, **Spotify account**, **Station volume** (Normal, +3, +6, +9 dB), **Bass boost · Car audio**, and **Bass boost · Headphones / earbuds** (each Off, +2 … +12 dB).
 
 ### Radio
 

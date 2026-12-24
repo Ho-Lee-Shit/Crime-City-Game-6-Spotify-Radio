@@ -157,7 +157,21 @@ press({ "LEFT" }); press({ "LEFT" })
 assert(STORE.boost == 9 and EMITS[#EMITS].p.db == 9, "wraps round")
 press({ "RIGHT" })
 assert(STORE.boost == 0 and EMITS[#EMITS].p.db == 0)
-press({ "UP" }); press({ "UP" }); press({ "ENTER" })
+-- bass boost: two independent rows directly under station volume, both kept in vise.storage
+press({ "DOWN" }); press({ "RIGHT" })
+has(frame(), "Bass boost · Car audio"); has(frame(), "+2 dB")
+assert(STORE.bass_car == 2 and last_cmd() == "bass" and EMITS[#EMITS].p.car == 2 and EMITS[#EMITS].p.earbuds == 0)
+press({ "RIGHT" }); press({ "LEFT" }); press({ "LEFT" })
+assert(STORE.bass_car == 0 and EMITS[#EMITS].p.car == 0, "car bass steps around")
+press({ "LEFT" })
+assert(STORE.bass_car == 12 and EMITS[#EMITS].p.car == 12, "car bass wraps to +12")
+press({ "DOWN" }); press({ "RIGHT" })
+has(frame(), "Bass boost · Headphones / earbuds"); has(frame(), "+2 dB")
+assert(STORE.bass_earbuds == 2 and last_cmd() == "bass" and EMITS[#EMITS].p.car == 12 and EMITS[#EMITS].p.earbuds == 2, "earbuds change without touching car")
+press({ "LEFT" }); press({ "LEFT" })
+assert(STORE.bass_earbuds == 12 and EMITS[#EMITS].p.earbuds == 12 and EMITS[#EMITS].p.car == 12)
+for _ = 1, 4 do press({ "UP" }) end
+press({ "ENTER" })
 has(frame(), "Paramètres")
 press({ "BACKSPACE" })
 has(frame(), "LECTURE EN COURS")
@@ -171,7 +185,7 @@ assert(last_cmd() == "volume" and EMITS[#EMITS].p.percent == 80)
 has(frame(), "Son dans tes écouteurs")
 
 -- 17b. the account row: only A / Enter asks for the browser
-press({ "ENTER" }); for _ = 1, 3 do press({ "DOWN" }) end
+press({ "ENTER" }); for _ = 1, 5 do press({ "DOWN" }) end
 local before = #EMITS
 press({ "RIGHT" }); press({ "LEFT" })
 for i = before + 1, #EMITS do assert(EMITS[i].p.cmd ~= "login", "arrows do not link") end
@@ -277,12 +291,16 @@ fn english_by_default() {
     let lua = mlua::Lua::new();
     lua.globals().set("APP", "spotify").unwrap();
     lua.load(FAKE_VISE).set_name("fake_vise").exec().unwrap();
+    lua.load("STORE = { bass_car = 4, bass_earbuds = 10 }").exec().unwrap();
     lua.load(&src).set_name("spotify_phone.luau").exec().unwrap_or_else(|e| panic!("load: {e}"));
     lua.load(r#"
         PHONE_OPEN = true
         for _ = 1, 3 do TICK(1 / 30) end
         launch()
         has(frame(), "NOW PLAYING")
+        local bass
+        for _, e in ipairs(EMITS) do if e.p and e.p.cmd == "bass" then bass = e.p end end
+        assert(bass and bass.car == 4 and bass.earbuds == 10, "saved bass boosts are sent when the app opens")
         EV["spotify:error"]({ message = "Refusé: Premium requis ou playlist d'un autre compte" })
         has(frame(), "Refused: Premium needed")
         assert(STORE.lang == nil, "nothing written until the player chooses")

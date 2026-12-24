@@ -141,6 +141,29 @@ do
     end
 end
 
+-- Bass boost (settings), in dB from 0 (bypass) to +12, in 2 dB steps. Saved independently for the two outputs:
+-- car speakers and headphones / earbuds. The DSP itself lives in vi_radio's station injector.
+local bass_car, bass_earbuds = 0, 0
+do
+    local ok, v = pcall(function()
+        return vise.storage.get("bass_car")
+    end)
+    if ok and type(v) == "number" and v >= 0 and v <= 12 and v % 2 == 0 then
+        bass_car = v
+    end
+    ok, v = pcall(function()
+        return vise.storage.get("bass_earbuds")
+    end)
+    if ok and type(v) == "number" and v >= 0 and v <= 12 and v % 2 == 0 then
+        bass_earbuds = v
+    end
+end
+
+local function send_sound_settings()
+    cmd("boost", { db = boost })
+    cmd("bass", { car = bass_car, earbuds = bass_earbuds })
+end
+
 -- The .asi writes its messages in French: the known ones are put into English here.
 local BRIDGE_EN: { { string } } = {
     { "^Mets tes écouteurs ou la radio sur Spotify", "Put your earbuds or the car radio on the Spotify station" },
@@ -785,6 +808,36 @@ local SETTINGS: { any } = {
     },
     {
         label = function(): string
+            return L("Basses · Autoradio", "Bass boost · Car audio")
+        end,
+        value = function(): string
+            return if bass_car == 0 then L("Non", "Off") else "+" .. bass_car .. " dB"
+        end,
+        change = function(dir: number)
+            bass_car = (bass_car + (if dir < 0 then -2 else 2)) % 14
+            cmd("bass", { car = bass_car, earbuds = bass_earbuds })
+            pcall(function()
+                vise.storage.set("bass_car", bass_car)
+            end)
+        end,
+    },
+    {
+        label = function(): string
+            return L("Basses · Écouteurs / oreillettes", "Bass boost · Headphones / earbuds")
+        end,
+        value = function(): string
+            return if bass_earbuds == 0 then L("Non", "Off") else "+" .. bass_earbuds .. " dB"
+        end,
+        change = function(dir: number)
+            bass_earbuds = (bass_earbuds + (if dir < 0 then -2 else 2)) % 14
+            cmd("bass", { car = bass_car, earbuds = bass_earbuds })
+            pcall(function()
+                vise.storage.set("bass_earbuds", bass_earbuds)
+            end)
+        end,
+    },
+    {
+        label = function(): string
             return L("Compte Spotify", "Spotify account")
         end,
         value = function(): string
@@ -983,7 +1036,7 @@ local function open_app()
     focus = B_PLAY
     opened_at = clock
     poll_left = POLL_SECONDS
-    cmd("boost", { db = boost })
+    send_sound_settings()
     cmd("state", { full = true }) -- full: also the volume (one Web API call per opening)
 end
 
@@ -1018,7 +1071,7 @@ vise.events.on("spotify:glass", function(p: any)
         end
         fonts_known = true
         fit_cache = {}
-        cmd("boost", { db = boost }) -- the .asi is there: the station as loud as the settings say
+        send_sound_settings() -- the .asi is there: apply the saved station volume and both bass boosts
         return
     end
     live = p.live == true
