@@ -44,8 +44,16 @@ has(frame(), "Road trip")
 -- 4. the search: typing keys kept from the game, then back to it
 press({ "ENTER" })
 has(frame(), "Rechercher")
-assert(KEYS == 3, "typing keys kept from the game: " .. KEYS)
+has(frame(), "Xbox : A taper"); has(frame(), "PC : taper"); has(frame(), "Retour arrière quitte")
+assert(KEYS == 2, "search blocks typing keys only, leaving native Back to the game: " .. KEYS)
 press({ 0x44 }); press({ 0x41 }); press({ 0x46 }); press({ 0x54 })
+has(frame(), "daft")
+-- the visible two-cell BKSP button works from the gamepad keyboard
+for _ = 1, 3 do press({}, { "DPAD_DOWN" }) end
+for _ = 1, 7 do press({}, { "DPAD_RIGHT" }) end
+press({}, { "A" })
+has(frame(), "daf")
+press({ 0x54 })
 has(frame(), "daft")
 press({ "ENTER" })
 assert(last_cmd() == "search" and EMITS[#EMITS].p.q == "daft")
@@ -126,11 +134,18 @@ TO_LIBRARY()
 EV["spotify:list"]({ kind = "playlists", items = {} })
 press_mnk("ENTER", "A") -- the first row: search, and nothing typed by the A
 EV["spotify:list"]({ kind = "playlists", items = { { name = "Late", sub = "", uri = "liked" } } }) -- a second, late answer
-assert(KEYS == 3, "a late playlists answer keeps the search open: " .. KEYS)
-for _ = 1, 45 do press({ "BACKSPACE" }); if KEYS ~= 3 then break end end
+assert(KEYS == 2, "a late playlists answer keeps the search open: " .. KEYS)
+has(frame(), "Xbox : A taper"); has(frame(), "PC : taper"); has(frame(), "Retour arrière quitte")
+for _ = 1, 45 do press({ 0x2E }) end -- PC Delete erases the old query without leaving search
+assert(KEYS == 2, "still in search after Delete")
 press({ "ENTER" })
 press_mnk(0x41, "LB"); press_mnk(0x58, "X"); press_mnk("SPACE", "X"); press_mnk(0x59, "Y")
 has(frame(), "ax y")
+-- Backspace is no longer swallowed by search: the native phone gets it and closes through its own Back path
+press({ "BACKSPACE" })
+for _ = 1, 36 do TICK(1 / 30) end
+assert(PICTURE == nil and overlay() == "", "Backspace on search quits the phone through native Back")
+assert(KEYS == 0, "keys returned after native Back")
 
 -- 17. the gear: settings, language and "keep keys from the game", kept in vise.storage
 launch()
@@ -139,9 +154,10 @@ for _ = 1, 3 do press({ "LEFT" }) end -- previous, shuffle, round to the gear
 press({ "ENTER" })
 f = frame()
 has(f, "Paramètres"); has(f, "Français"); has(f, "Bloquer les touches du jeu")
+has(f, "Xbox : A changer"); has(f, "PC : Entrée ou flèches changer")
 assert(KEYS == 1, "Back kept on the settings page: " .. KEYS)
 press({ "ENTER" })
-has(frame(), "Settings"); has(frame(), "English")
+f = frame(); has(f, "Settings"); has(f, "English"); has(f, "Xbox: A change"); has(f, "PC: Enter or arrows change")
 assert(STORE.lang == "en", "language kept")
 EV[APP .. ":error"]({ message = "Mets tes écouteurs ou la radio sur Spotify" })
 has(frame(), "Put your earbuds or the car radio on the Spotify station")

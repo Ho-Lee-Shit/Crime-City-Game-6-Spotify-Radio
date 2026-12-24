@@ -110,7 +110,9 @@ fn typing_now() -> bool {
     }
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = unsafe { GetTickCount64() };
-    let down = (0x08..0xE3).any(|vk| key_hidden(vk, BACK | TYPING) && unsafe { GetAsyncKeyState(vk) } < 0);
+    // Only real typing keys hide the keyboard-as-gamepad state. Backspace and Escape are Back actions and
+    // must reach the native page during search so its normal close/back transition still works.
+    let down = (0x08..0xE3).any(|vk| key_hidden(vk, TYPING) && unsafe { GetAsyncKeyState(vk) } < 0);
     if down {
         LAST.store(now, Release);
     }
@@ -253,6 +255,16 @@ mod tests {
         assert_eq!(filter_key(0x57, DOWN, 0), 0, "still held from the search: still hidden");
         assert_eq!(filter_key(0x57, 0, 0), 0, "let go");
         assert_eq!(filter_key(0x57, DOWN, 0), DOWN, "a new press goes through");
+        for vk in [b'Q', b'E', b'R', b'T'] {
+            assert_eq!(filter_key(vk as i32, DOWN, TYPING), 0, "gameplay typing key hidden during search");
+            filter_key(vk as i32, 0, TYPING);
+        }
+        assert_eq!(filter_key(0x2E, DOWN, TYPING), 0, "Delete erases in the phone, not the game");
+        filter_key(0x2E, 0, TYPING);
+        assert_eq!(filter_key(0x08, DOWN, TYPING), DOWN, "Backspace stays with the game for native Back");
+        assert_eq!(filter_key(0x08, 0, TYPING), 0);
+        assert_eq!(filter_key(0x1B, DOWN, TYPING), DOWN, "Escape stays with the game for native Back");
+        assert_eq!(filter_key(0x1B, 0, TYPING), 0);
         assert_eq!(filter_key(0x08, DOWN, BACK), 0);
         filter_key(0x08, 0, 0);
         assert_eq!(filter_key(0x26, DOWN, BACK | TYPING), DOWN, "arrows are the game's unless NAV");

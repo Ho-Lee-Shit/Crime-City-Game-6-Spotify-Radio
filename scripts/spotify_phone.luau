@@ -74,7 +74,7 @@ local KEYS = {
     { "a", "b", "c", "d", "e", "f", "g", "h", "i", "j" },
     { "k", "l", "m", "n", "o", "p", "q", "r", "s", "t" },
     { "u", "v", "w", "x", "y", "z", "0", "1", "2", "3" },
-    { "4", "5", "6", "7", "8", "9", "esp", "<-", "OK" }, -- OK is two keys wide
+    { "4", "5", "6", "7", "8", "9", "esp", "BKSP", "OK" }, -- BKSP is two keys wide
 }
 local MAX_QUERY = 40
 local query = ""
@@ -732,10 +732,11 @@ local function draw_search(X: number, Y: number, W: number, H: number)
     local top = fy + fh + H * 0.04
     for r = 1, #KEYS do
         local row = KEYS[r]
+        local x = X + pad
         for c = 1, #row do
             local k = row[c]
-            local x, y = X + pad + (c - 1) * kw, top + (r - 1) * kh
-            local w = if k == "OK" then kw * 2 else kw
+            local y = top + (r - 1) * kh
+            local w = if k == "BKSP" then kw * 2 else kw
             local sel = r == ky and c == kx
             rect(x + 2, y + 2, w - 4, kh - 4, if k == "OK" then GREEN elseif sel then WHITE else CARD, 4)
             local col = if k == "OK" or sel then BLACK else WHITE
@@ -743,10 +744,16 @@ local function draw_search(X: number, Y: number, W: number, H: number)
             if sel and k == "OK" then
                 outline(x + 1, y + 1, w - 2, kh - 2, 1, 1, 1, 1, 4, 2)
             end
+            x += w
         end
     end
     local hy = top + #KEYS * kh + 8
-    text(X + W / 2, hy, L("A taper  X effacer  Y chercher  B retour", "A type  X erase  Y search  B back"), GREY, F.small, 1)
+    local xb = L("Xbox : A taper  X effacer  Y chercher  B quitter", "Xbox: A type  X erase  Y search  B exit")
+    local pc = L("PC : taper  Entrée chercher  Suppr effacer", "PC: type  Enter search  Del erase")
+    local pc_back = L("PC : Retour arrière quitte le téléphone", "PC: Backspace exits the phone")
+    text(X + W / 2, hy, fit(xb, F.small, W - 2 * pad), GREY, F.small, 1)
+    text(X + W / 2, hy + H * 0.032, fit(pc, F.small, W - 2 * pad), GREY, F.small, 1)
+    text(X + W / 2, hy + H * 0.064, fit(pc_back, F.small, W - 2 * pad), GREY, F.small, 1)
 end
 
 local function draw_login(X: number, Y: number, W: number, H: number)
@@ -872,7 +879,12 @@ local function draw_settings(X: number, Y: number, W: number, H: number)
         local vw = measure(v, F.row)
         tri(right - 34 - vw - 10, y + rh * 0.32, 10, rh * 0.3, if i == set_sel then GREEN else GREY, true)
     end
-    text(X + W / 2, Y + H - H * 0.13, L("A : changer    B : retour", "A: change    B: back"), GREY, F.small, 1)
+    local xb = L("Xbox : A changer  B retour", "Xbox: A change  B back")
+    local pc = L("PC : Entrée ou flèches changer", "PC: Enter or arrows change")
+    local pc_back = L("PC : Retour arrière ou Échap retour", "PC: Backspace or Esc back")
+    text(X + W / 2, Y + H - H * 0.20, fit(xb, F.small, W - 2 * pad), GREY, F.small, 1)
+    text(X + W / 2, Y + H - H * 0.165, fit(pc, F.small, W - 2 * pad), GREY, F.small, 1)
+    text(X + W / 2, Y + H - H * 0.13, fit(pc_back, F.small, W - 2 * pad), GREY, F.small, 1)
     text(X + W / 2, Y + H - H * 0.08, "Spotify APP MOD " .. VERSION, DIM, F.small, 1)
 end
 
@@ -960,7 +972,7 @@ local function watch_keyboard()
     for vk = 0x30, 0x5A do -- digits, letters
         if down(vk) then keyboard_at = clock return end
     end
-    for _, vk in ipairs({ 0x08, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x1B, 0x20, 0x25, 0x26, 0x27, 0x28 }) do
+    for _, vk in ipairs({ 0x08, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x1B, 0x20, 0x25, 0x26, 0x27, 0x28, 0x2E }) do
         if down(vk) then keyboard_at = clock return end
     end
 end
@@ -1087,7 +1099,9 @@ local function keys_to_keep(): number
     if not block_keys or closing > 0 then
         return 0 -- the game's home is coming back: everything is for it
     end
-    local k = if screen == "player" then 0 else KEY_BACK
+    -- Search keeps only the typing keys away from gameplay. Backspace, Escape and pad B stay with the
+    -- native phone page so its normal Back action (and the game's own page transition) keep working.
+    local k = if screen == "player" or screen == "search" then 0 else KEY_BACK
     if screen == "search" then
         k += KEY_TYPING
     end
@@ -1134,12 +1148,18 @@ local function handle_search(up: boolean, down: boolean, left: boolean, right: b
         if input.just_pressed(vk) then type_char(string.char(vk - 0x30)) end
     end
     if input.just_pressed("SPACE") then type_char(" ") end
-    if input.just_pressed("ESCAPE") then -- cancel the search, keep what was typed
+    -- On the native phone page, Escape and Backspace are deliberately left visible to the game: its
+    -- own Back action closes the phone. The script only backs out in the overlay fallback.
+    if not native_page and input.just_pressed("ESCAPE") then
         screen = "library"
         return
     end
-    if input.just_pressed("BACKSPACE") then
+    if not native_page and input.just_pressed("BACKSPACE") then
         if query == "" then screen = "library" else query = string.sub(query, 1, -2) end
+        return
+    end
+    if input.just_pressed(0x2E) then -- PC Delete: delete text without invoking the game's Back action
+        query = string.sub(query, 1, -2)
         return
     end
     if input.just_pressed("ENTER") then
@@ -1156,7 +1176,7 @@ local function handle_search(up: boolean, down: boolean, left: boolean, right: b
         local k = KEYS[ky][kx]
         if k == "OK" then
             submit_search()
-        elseif k == "<-" then
+        elseif k == "BKSP" then
             query = string.sub(query, 1, -2)
         else
             type_char(if k == "esp" then " " else k)
@@ -1164,7 +1184,7 @@ local function handle_search(up: boolean, down: boolean, left: boolean, right: b
     end
     if pad_pressed("X") then query = string.sub(query, 1, -2) end
     if pad_pressed("Y") then submit_search() end
-    if pad_pressed("B") then screen = "library" end
+    if pad_pressed("B") and not native_page then screen = "library" end
 end
 
 local function handle_input()
@@ -1175,7 +1195,7 @@ local function handle_input()
     -- the home: the app closes with it. On our other screens the game does not see
     -- B, Backspace or Escape (keys_to_keep), so they go back inside the app; where they
     -- cannot be kept from the game, it left its page all the same: the app closes too.
-    if native_page and ((vise.input.just_pressed("BACKSPACE") and (screen == "player" or not kept_keys))
+    if native_page and ((vise.input.just_pressed("BACKSPACE") and (screen == "player" or screen == "search" or not kept_keys))
         or (pad_pressed("B") and (screen == "player" or not kept_pads))) then
         close_app()
         return

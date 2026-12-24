@@ -108,9 +108,11 @@ Open Spotify on the PC, then in game open the phone's *Spotify* tile → **Libra
 | Queue (view only) | ↑ ↓; Backspace leaves | D-pad ↑ ↓; B |
 | Select / back | Enter / Backspace or Esc | A / B |
 | Settings gear | ← from shuffle wraps to gear, Enter | D-pad ←, then A |
-| Search | letters/digits/Space, Backspace, Enter searches, Esc leaves | on-screen keyboard: A types, X erases, Y searches, B leaves |
+| Search | type letters/digits/Space, Enter searches, Delete erases; Backspace keeps the game's native Back action and closes the phone | on-screen keyboard: A selects/types, X erases, Y searches, B exits; the wide BKSP key erases too |
 
 The Settings gear controls app language, whether the app withholds its keys from the game, Spotify account re-linking, station volume and bass boost. Settings include **Language** (English/French), **Keep keys from the game**, **Spotify account**, **Station volume** (Normal, +3, +6, +9 dB), **Bass boost · Car audio**, and **Bass boost · Headphones / earbuds** (each Off, +2 … +12 dB).
+
+While search is open, the mod blocks the game from receiving typing keys (letters such as Q/W/E/R/T, digits, Space and Enter) so it does not move the character or open gameplay shortcuts. Backspace, Escape and pad B are not hidden from the native phone page. Search and Settings footers show both Xbox and PC control hints.
 
 ### Radio
 
