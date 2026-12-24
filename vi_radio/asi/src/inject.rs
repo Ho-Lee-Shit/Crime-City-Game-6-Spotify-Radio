@@ -993,6 +993,21 @@ unsafe fn put_back(sess: &[ISimpleAudioVolume], v: f32, muted: bool) -> bool {
 static WRITE_WARNED: AtomicBool = AtomicBool::new(false);
 static GUARD_SPAWNED: AtomicBool = AtomicBool::new(false);
 
+/// PowerShell -EncodedCommand: UTF-16LE, base64. Keeps the WMI command line free of quotes and spaces that WMI splits.
+fn powershell_encoded(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for c in bytes.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((c.get(1).copied().unwrap_or(0) as u32) << 8) | c.get(2).copied().unwrap_or(0) as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 fn spawn_guard() {
     if GUARD_SPAWNED.swap(true, Ordering::SeqCst) { return; }
     use std::os::windows::process::CommandExt;
@@ -1003,10 +1018,36 @@ fn spawn_guard() {
     let args = format!("\"{}\",vi_guard {}", dll.display(), std::process::id());
     let spawn = |flags: u32| std::process::Command::new(&rundll).raw_arg(&args).creation_flags(flags)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
-    // out of the game's job object if it has one (a kill-on-close job would end the guard with the game)
-    match spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(CREATE_NO_WINDOW)) {
-        Ok(c) => log(&format!("inject: exit guard started (pid {})", c.id())),
-        Err(e) => { log(&format!("inject: exit guard could not start: {e}")); GUARD_SPAWNED.store(false, Ordering::SeqCst); }
+    // First ask Windows to break the guard out of the game's job object. LMB's job refuses breakaway, and its
+    // kill-on-close then kills a normal child together with the game before it can restore Spotify. In that case
+    // ask the WMI service to create the guard: its process does not inherit the game's job.
+    match spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(c) => log(&format!("inject: exit guard started out-of-job (pid {})", c.id())),
+        Err(e) => {
+            let ps = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+                .join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+            // Win32_Process.Create stripped the embedded DLL quotes in plain rundll32 arguments ("Missing entry: vi_guard").
+            let rundll_path = rundll.display().to_string().replace('\'', "''");
+            let plugin_path = dll.display().to_string().replace('\'', "''");
+            let inner = format!("$ErrorActionPreference='Stop'; Start-Process -FilePath '{}' -ArgumentList '\"{}\",vi_guard {}' -WindowStyle Hidden",
+                rundll_path, plugin_path, std::process::id());
+            let encoded = powershell_encoded(&inner);
+            let guard_cmd = format!("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}");
+            let script = format!("$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{guard_cmd}'}}; exit $r.ReturnValue");
+            let wmi = std::process::Command::new(&ps).args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+            match wmi {
+                Ok(mut helper) => {
+                    // The WMI request is quick; wait for it here so the helper is not cut short by the job before creating the guard.
+                    let _ = helper.wait();
+                    log(&format!("inject: exit guard submitted out-of-job through WMI (breakaway error: {e})"));
+                }
+                Err(e2) => match spawn(CREATE_NO_WINDOW) {
+                    Ok(c) => log(&format!("inject: exit guard started only inside the game job (pid {}; WMI error: {e2})", c.id())),
+                    Err(e3) => { log(&format!("inject: exit guard could not start: breakaway {e}; WMI {e2}; direct {e3}")); GUARD_SPAWNED.store(false, Ordering::SeqCst); }
+                }
+            }
+        }
     }
 }
 
