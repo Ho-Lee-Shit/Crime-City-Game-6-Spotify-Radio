@@ -27,6 +27,9 @@ pub const W: usize = 256; pub const H: usize = 256; pub const PIXELS: usize = W 
 /// Desired content: the base Spotify texture or a cover. The slot itself always holds ICON_TEX.
 pub static TEX: AtomicUsize = AtomicUsize::new(0);
 pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
+/// After swapping the donor slot, keep invalidating the wheel for a moment. The wheel can already have cached the
+/// donor's original blank placeholder in the frame that loaded it; one invalidation in that same tick was not enough.
+static REFRESH_TICKS: AtomicUsize = AtomicUsize::new(0);
 // Original descriptor record of the stable view, restored when a song has no artwork.
 static ICON_RECORD: AtomicUsize = AtomicUsize::new(0);
 // The descriptor record keep() last left in the stable view (steer_view); 0 = the view is not written to again.
@@ -272,6 +275,11 @@ fn let_go(published: usize, entry: Option<(usize, usize)>, icon: usize) -> Optio
 pub unsafe fn keep(image: usize) {
     if ICON_BUF.load(Ordering::SeqCst) == 0 { return; }
     tls_ready(image);
+    if REFRESH_TICKS.load(Ordering::SeqCst) > 0 {
+        REFRESH_TICKS.fetch_sub(1, Ordering::SeqCst);
+        let r = radio_object(image);
+        if r != 0 { set_changed(r); }
+    }
     // checked before anything goes through our texture, which may be freed once the game has let go of it
     let entry = vault_entry(image).map(|ne| (ne, rq(ne)));
     let e = SLOT_ENTRY.load(Ordering::SeqCst);
@@ -322,7 +330,11 @@ pub unsafe fn keep(image: usize) {
         // descriptor it found (vi_radio.log showed the swap, but the wheel kept the old picture). Tell the radio UI
         // that the list changed again: it resolves the unchanged key once more, this time to our texture.
         let r = radio_object(image);
-        if r != 0 { set_changed(r); log("icon: radio UI refreshed for the new icon"); }
+        if r != 0 {
+            set_changed(r);
+            REFRESH_TICKS.store(30, Ordering::SeqCst);
+            log("icon: radio UI refresh scheduled for the new icon");
+        }
     }
 }
 
