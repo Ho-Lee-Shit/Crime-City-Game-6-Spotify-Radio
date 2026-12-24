@@ -68,6 +68,7 @@ pub fn worker(rx: Receiver<String>) {
                 }
                 "volume" => volume = cmd["percent"].as_i64(),
                 "boost" => station_boost(cmd["db"].as_f64().unwrap_or(0.0)),
+                "bass" => station_bass(cmd["car"].as_f64().unwrap_or(0.0), cmd["earbuds"].as_f64().unwrap_or(0.0)),
                 _ => acted |= guarded(|| sp.handle(&cmd)),
             }
         }
@@ -616,6 +617,30 @@ fn boost_thousandths(db: f64) -> u64 {
     (1000.0 * 10f64.powf(db / 20.0)).round() as u64
 }
 
+/// Bass boost in tenths of a dB, as vi_radio's injector exports expect. Each output is set independently.
+fn station_bass(car_db: f64, earbuds_db: f64) {
+    let name: Vec<u16> = "vi_radio.asi".encode_utf16().chain([0]).collect();
+    unsafe {
+        let m = GetModuleHandleW(name.as_ptr());
+        if m.is_null() {
+            return;
+        }
+        for (symbol, db) in [(b"vi_inject_bass_car\0".as_ptr(), car_db), (b"vi_inject_bass_earbuds\0".as_ptr(), earbuds_db)] {
+            let f = GetProcAddress(m, symbol);
+            if f.is_null() {
+                continue; // an older vi_radio without the bass exports
+            }
+            let f: unsafe extern "system" fn(*const u64) -> u32 = std::mem::transmute(f);
+            f(&bass_tenths(db));
+        }
+    }
+}
+
+fn bass_tenths(db: f64) -> u64 {
+    let db = if db.is_finite() { db.clamp(0.0, 12.0) } else { 0.0 };
+    (db * 10.0).round() as u64
+}
+
 /// Does the game carry Spotify right now? Asks the bundled, patched vi_radio.asi
 /// (c4k3ss' GTA-VI-Spotify-Radio), which plays Spotify through the game's audio
 /// (car radio, earbuds) and mutes it on the PC. None = that vi_radio is not loaded.
@@ -848,6 +873,14 @@ mod tests {
         assert_eq!(boost_thousandths(0.0), 1000);
         assert_eq!(boost_thousandths(6.0), 1995);
         assert_eq!((boost_thousandths(-20.0), boost_thousandths(99.0), boost_thousandths(f64::NAN)), (1000, 3981, 1000));
+    }
+
+    #[test]
+    fn bass_boost_in_tenths_of_a_db() {
+        assert_eq!(bass_tenths(0.0), 0);
+        assert_eq!(bass_tenths(2.0), 20);
+        assert_eq!(bass_tenths(12.0), 120);
+        assert_eq!((bass_tenths(-20.0), bass_tenths(99.0), bass_tenths(f64::NAN), bass_tenths(f64::INFINITY)), (0, 120, 0, 0));
     }
 
     #[test]

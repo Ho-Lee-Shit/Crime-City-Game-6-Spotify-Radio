@@ -82,6 +82,9 @@ static COMP: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Output gain (f32 bits), vi_inject_gain.
 static GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// Bass boost in dB (f32 bits): separate for the player's car speakers and for headphones / earbuds.
+static BASS_CAR_DB: AtomicU32 = AtomicU32::new(0);
+static BASS_EARBUDS_DB: AtomicU32 = AtomicU32::new(0);
 /// A local file's loudness gain as applied now (dB, f32 bits), ramping to loud::target_db().
 static NORM_DB: AtomicU32 = AtomicU32::new(0);
 /// Headroom of the carrier song last written over (f32 bits, NaN = none yet), for the log.
@@ -313,6 +316,56 @@ fn soft_limit(x: f32) -> f32 {
     if a <= K { x } else { (K + (1.0 - K) * ((a - K) / (1.0 - K)).tanh()).copysign(x) }
 }
 
+/// Low shelf used for the bass boost: 120 Hz corner, Butterworth Q. Transposed direct form II keeps the state of
+/// one channel between mixer blocks (each block is only 256 frames and a song can last minutes).
+#[derive(Clone, Copy)]
+struct LowShelf { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, z1: f32, z2: f32 }
+impl LowShelf {
+    const BYPASS: Self = Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 };
+    fn new(gain_db: f32, freq_hz: f64) -> Self {
+        let a = 10f64.powf(gain_db as f64 / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq_hz / SR;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0f64.sqrt()); // shelf slope 1.0
+        let beta = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) + (a - 1.0) * cos + beta;
+        Self {
+            b0: ((a * ((a + 1.0) - (a - 1.0) * cos + beta)) / a0) as f32,
+            b1: ((2.0 * a * ((a - 1.0) - (a + 1.0) * cos)) / a0) as f32,
+            b2: ((a * ((a + 1.0) - (a - 1.0) * cos - beta)) / a0) as f32,
+            a1: ((-2.0 * ((a - 1.0) + (a + 1.0) * cos)) / a0) as f32,
+            a2: (((a + 1.0) + (a - 1.0) * cos - beta) / a0) as f32,
+            z1: 0.0, z2: 0.0,
+        }
+    }
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+struct BassEq { gain_db: f32, channels: [LowShelf; 2] }
+impl BassEq {
+    const fn new() -> Self { Self { gain_db: -1.0, channels: [LowShelf::BYPASS; 2] } }
+    fn set(&mut self, gain_db: f32) {
+        if (self.gain_db - gain_db).abs() > 0.001 {
+            self.gain_db = gain_db;
+            self.channels = if gain_db > 0.0 {
+                let ch = LowShelf::new(gain_db, 120.0);
+                [ch, ch]
+            } else {
+                [LowShelf::BYPASS; 2]
+            };
+        }
+    }
+}
+struct EqCell(UnsafeCell<BassEq>);
+unsafe impl Sync for EqCell {}
+static BASS_EQ: EqCell = EqCell(UnsafeCell::new(BassEq::new()));
+
 /// A captured packet that, given `comp`, would be far too loud to be a song (PEAK_MAX).
 fn too_loud(d: &[f32], comp: f32) -> bool { d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp > PEAK_MAX }
 
@@ -341,17 +394,33 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         let g = f(&GAIN);
         let g0 = g * 10f32.powf(cur / 20.0);
         let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
+        // Car speakers and the player's earbuds / headphones share this station injector. The game's radio object
+        // names the vehicle the player is in; on foot (or anywhere without a player vehicle) the station is playing
+        // through the earbuds. The shelf is bypassed at 0 dB, so a zero setting leaves the samples bit-identical.
+        let image = IMAGE.load(Ordering::Relaxed);
+        let radio = if image == 0 { 0 } else { crate::game::radio_object(image) };
+        let in_car = radio != 0 && unsafe { rq(radio + crate::game::O_PLAYER_VEH) } != 0;
+        let bass_setting = if in_car { &BASS_CAR_DB } else { &BASS_EARBUDS_DB };
+        let bass_db = f(bass_setting);
+        let eq = &mut *BASS_EQ.0.get();
+        eq.set(bass_db);
+        let bass_on = bass_db > 0.0;
         for k in 0..FRAMES {
             let gk = g0 + dg * k as f32;
             let at = ((r as usize + k) & (NFR - 1)) * 2;
             let (mut l, mut rr) = (f32::from_bits(RING[at].load(Ordering::Relaxed)) * gk, f32::from_bits(RING[at + 1].load(Ordering::Relaxed)) * gk);
-            if g > 1.0 { (l, rr) = (soft_limit(l), soft_limit(rr)); } // the phone app's station boost
+            if bass_on {
+                l = eq.channels[0].process(l);
+                rr = eq.channels[1].process(rr);
+            }
+            if g > 1.0 || bass_on { (l, rr) = (soft_limit(l), soft_limit(rr)); } // station + bass boost headroom
             blk[k] = l; blk[FRAMES + k] = rr; blk[2 * FRAMES + k] = (l + rr) * 0.5;
         }
         r = r.wrapping_add(FRAMES as u32);
         BLOCKS.fetch_add(1, Ordering::Relaxed);
     } else {
         blk.fill(0.0);
+        (&mut *BASS_EQ.0.get()).channels = [LowShelf::BYPASS; 2];
         NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
     }
     R.store(r, Ordering::Relaxed);
@@ -508,6 +577,26 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
     let g = (*p as f32 / 1000.0).clamp(0.0, 8.0);
     GAIN.store(g.to_bits(), Ordering::SeqCst);
     log(&format!("inject: gain {g:.3}"));
+    0
+}
+
+/// Bass boost in tenths of a dB, for the car speakers (vi_inject_bass_car). 0 = bypass, maximum +12 dB.
+#[no_mangle]
+pub unsafe extern "system" fn vi_inject_bass_car(p: *const u64) -> u32 {
+    if p.is_null() { return 1; }
+    let db = (*p as f32 / 10.0).clamp(0.0, 12.0);
+    BASS_CAR_DB.store(db.to_bits(), Ordering::SeqCst);
+    log(&format!("inject: car bass +{db:.1} dB"));
+    0
+}
+
+/// Bass boost in tenths of a dB for headphones / earbuds (vi_inject_bass_earbuds). 0 = bypass, maximum +12 dB.
+#[no_mangle]
+pub unsafe extern "system" fn vi_inject_bass_earbuds(p: *const u64) -> u32 {
+    if p.is_null() { return 1; }
+    let db = (*p as f32 / 10.0).clamp(0.0, 12.0);
+    BASS_EARBUDS_DB.store(db.to_bits(), Ordering::SeqCst);
+    log(&format!("inject: headphones / earbuds bass +{db:.1} dB"));
     0
 }
 
@@ -741,6 +830,50 @@ fn parse_saved(t: &str) -> (f32, bool) {
 #[cfg(test)]
 mod tests {
     use super::{parse_saved, saved_owner};
+
+    fn shelf_gain(db: f32, hz: f64) -> f32 {
+        let mut f = super::LowShelf::new(db, 120.0);
+        let mut input = 0.0f64;
+        let mut output = 0.0f64;
+        for n in 0..12000 {
+            let x = (2.0 * std::f64::consts::PI * hz * n as f64 / super::SR).sin() as f32;
+            let y = f.process(x);
+            if n >= 4000 { input += (x as f64).powi(2); output += (y as f64).powi(2); }
+        }
+        (output / input).sqrt() as f32
+    }
+
+    #[test]
+    fn bass_shelf_boosts_lows_without_boosting_highs() {
+        let low = shelf_gain(12.0, 50.0);
+        let mid = shelf_gain(12.0, 1000.0);
+        assert!(low > 3.0, "50 Hz +12 dB shelf gain was only {low:.3}x");
+        assert!((mid - 1.0).abs() < 0.08, "1 kHz should stay near unity at +12 dB, got {mid:.3}x");
+        assert!(shelf_gain(0.0, 50.0).abs() < 1.001);
+        let mut bypass = super::LowShelf::BYPASS;
+        assert_eq!((bypass.process(0.25), bypass.process(-1.5)), (0.25, -1.5));
+    }
+
+    #[test]
+    fn bass_routes_and_limits_are_independent() {
+        use std::sync::atomic::Ordering;
+        unsafe {
+            assert_eq!(super::vi_inject_bass_car(&100), 0);
+            assert_eq!(super::f(&super::BASS_CAR_DB), 10.0);
+            assert_eq!(super::f(&super::BASS_EARBUDS_DB), 0.0);
+            assert_eq!(super::vi_inject_bass_earbuds(&60), 0);
+            assert_eq!(super::f(&super::BASS_EARBUDS_DB), 6.0);
+            assert_eq!(super::vi_inject_bass_car(&999), 0);
+            assert_eq!(super::f(&super::BASS_CAR_DB), 12.0, "maximum +12 dB");
+            assert_eq!(super::vi_inject_bass_earbuds(&0), 0);
+            assert_eq!(super::BASS_EARBUDS_DB.load(Ordering::SeqCst), 0);
+            assert_eq!(super::vi_inject_bass_car(std::ptr::null()), 1);
+        }
+        let mut eq = super::BassEq::new();
+        eq.set(0.0);
+        assert_eq!(eq.gain_db, 0.0);
+        assert_eq!(eq.channels[0].process(0.3), 0.3);
+    }
 
     #[test]
     fn a_boosted_song_stays_under_full_scale() {
