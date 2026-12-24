@@ -114,6 +114,10 @@ fn run(rx: Receiver<Value>, event: &'static str, scripts: PathBuf) {
         let mut kept = (told.keys, told.pads);
         for m in first.into_iter().chain(rx.try_iter()) {
             heard = Instant::now();
+            if m.get("typed").is_some() {
+                // Separate captured characters from the blocked VISE input API, on the existing glass channel.
+                crate::emit(event, &json!({ "typed": m["typed"] }).to_string());
+            }
             if m["hello"] == json!(true) {
                 game_draws(); // scripts run: the game is up, even with VISE's overlay turned off
                 let fonts = json!({ "regular": art.widths(false), "bold": art.widths(true) });

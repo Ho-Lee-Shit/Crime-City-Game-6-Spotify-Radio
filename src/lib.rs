@@ -107,6 +107,14 @@ pub fn log(msg: &str) {
 unsafe extern "C" fn on_cmd(_user: *mut c_void, _name: StrView, payload: StrView) {
     // Runs on the game's script thread: never block here, hand off to the worker.
     let json = payload.to_string();
+    // Per-frame selective input block: ViceHook keeps only typing virtual keys from the game on this frame.
+    if json.contains("\"block_typing\"") {
+        if let Some(typed) = phone::keys::block_typing_keys() {
+            // The phone worker already owns the proven native -> Luau event and runs off the script thread.
+            phone::message(&serde_json::json!({ "typed": typed }).to_string());
+        }
+        return;
+    }
     if let Ok(guard) = TX.lock() {
         if let Some(tx) = guard.as_ref() {
             let _ = tx.send(json);

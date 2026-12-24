@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 /// Backspace, Escape, B.
 pub const BACK: u32 = 1;
-/// Letters, digits, space, Enter, punctuation.
+/// Letters, digits, space, Delete, punctuation. Enter stays available as the normal submit/menu key.
 pub const TYPING: u32 = 2;
 /// Arrows, Enter, D-pad, A, X, Y, LB, RB: when no page of the phone holds the focus.
 pub const NAV: u32 = 4;
@@ -22,6 +22,16 @@ static HIDDEN_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static HIDDEN_PADS: [AtomicU16; 4] = [const { AtomicU16::new(0) }; 4];
 static INSTALLED: Mutex<Option<(bool, bool)>> = Mutex::new(None);
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static VICE_BLOCK_KEY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static VICE_KEY_TO_TEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static VICE_BLOCK_LOGGED: AtomicBool = AtomicBool::new(false);
+static NATIVE_TYPED_LOGGED: AtomicBool = AtomicBool::new(false);
+static NATIVE_TEXT_LOGGED: AtomicBool = AtomicBool::new(false);
+static VICE_HANDLER_REGISTERED: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+struct TypedCapture { text: String, delete: bool }
+/// Written by ViceHook's keyboardHandler callback, drained on the next phone tick.
+static TYPED_QUEUE: Mutex<Vec<TypedCapture>> = Mutex::new(Vec::new());
 /// Presses of Backspace / Escape / B the GAME saw: each one leaves the phone page it shows. A
 /// press can be too short for the script to notice, never for this.
 static BACKS: AtomicU32 = AtomicU32::new(0);
@@ -39,7 +49,7 @@ pub fn backs_seen() -> u32 {
 }
 
 fn key_hidden(vk: i32, mode: u32) -> bool {
-    let typing = matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0x20 | 0x0D | 0x2E | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2);
+    let typing = matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0x20 | 0x2E | 0xA1 | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2);
     (mode & BACK != 0 && matches!(vk, 0x08 | 0x1B))
         || (mode & TYPING != 0 && typing)
         || (mode & NAV != 0 && matches!(vk, 0x25..=0x28 | 0x0D))
@@ -143,7 +153,97 @@ unsafe extern "system" fn game_pads(slot: u32, state: *mut u8) -> u32 {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
+}
+
+fn clear_typed_capture() {
+    if let Ok(mut q) = TYPED_QUEUE.lock() { q.clear(); }
+}
+
+fn typed_key_text(vk: u32) -> String {
+    let ktt_ptr = VICE_KEY_TO_TEXT.load(Acquire);
+    if !ktt_ptr.is_null() {
+        let ktt: unsafe extern "system" fn(u32, *mut c_char, i32) -> i32 = unsafe { std::mem::transmute(ktt_ptr) };
+        let mut buf = [0u8; 64];
+        let n = unsafe { ktt(vk, buf.as_mut_ptr().cast(), buf.len() as i32) };
+        if n > 0 { return String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]).into_owned(); }
+    }
+    // Layout-aware conversion returned nothing: ordinary ASCII keys still type in every keyboard layout.
+    match vk {
+        0x41..=0x5A => ((vk as u8 - b'A' + b'a') as char).to_string(),
+        0x30..=0x39 => (vk as u8 as char).to_string(),
+        0x60..=0x69 => ((b'0' + (vk as u8 - 0x60)) as char).to_string(),
+        0x20 => " ".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// ViceHook calls registered handlers for physical key transitions even while blockGameKey keeps those
+/// keys from the game/LMB and VISE's normal GetAsyncKeyState-backed input API. Only fresh typing-key downs
+/// are captured; Enter, Backspace, Escape, arrows and gamepad buttons continue through their normal paths.
+unsafe extern "system" fn vice_typed_key(
+    vk: u32, _repeats: u16, _scan: u8, _extended: i32, _alt: i32, was_down: i32, is_up: i32,
+) {
+    if STOPPED.load(Acquire) || MODE.load(Acquire) & TYPING == 0 || was_down != 0 || is_up != 0 { return; }
+    let capture = if vk == 0x2E || vk == 0xA1 { // Delete or Right Shift: one-character phone backspace
+        TypedCapture { text: String::new(), delete: true }
+    } else if key_hidden(vk as i32, TYPING) {
+        let text = typed_key_text(vk);
+        if text.is_empty() { return; }
+        TypedCapture { text, delete: false }
+    } else {
+        return;
+    };
+    if let Ok(mut q) = TYPED_QUEUE.lock() { q.push(capture); }
+}
+
+/// ViceHook is the input layer LMB actually reads (`mods/ViceHook.dll`). JasonLashFix uses its
+/// `blockGameInput` while its menu is open; the per-key `blockGameKey(vk)` is the selective version: other
+/// keys and the mouse still reach the game. Call once per game frame from the phone's script tick.
+pub fn block_typing_keys() -> Option<serde_json::Value> {
+    if STOPPED.load(Acquire) || MODE.load(Acquire) & TYPING == 0 { return None; }
+    let mut f = VICE_BLOCK_KEY.load(Acquire);
+    if f.is_null() {
+        unsafe {
+            let name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(Some(0)).collect();
+            let module = GetModuleHandleW(name.as_ptr());
+            if !module.is_null() {
+                f = GetProcAddress(module, b"blockGameKey\0".as_ptr());
+                if !f.is_null() {
+                    VICE_BLOCK_KEY.store(f, Release);
+                    VICE_KEY_TO_TEXT.store(GetProcAddress(module, b"keyToText\0".as_ptr()), Release);
+                    let register_ptr = GetProcAddress(module, b"keyboardHandlerRegister\0".as_ptr());
+                    if !register_ptr.is_null() && !VICE_HANDLER_REGISTERED.swap(true, AcqRel) {
+                        let register: unsafe extern "system" fn(Option<unsafe extern "system" fn(u32, u16, u8, i32, i32, i32, i32)>) =
+                            std::mem::transmute(register_ptr);
+                        register(Some(vice_typed_key));
+                        crate::log("phone keys: ViceHook keyboardHandler registered for native typing");
+                    }
+                }
+            }
+        }
+    }
+    if !f.is_null() {
+        let block: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(f) };
+        for vk in 0..256 { if key_hidden(vk, TYPING) { unsafe { block(vk); } } }
+        if !VICE_BLOCK_LOGGED.swap(true, AcqRel) {
+            crate::log("phone keys: ViceHook blockGameKey active; native typing capture enabled");
+        }
+    }
+    let captures = TYPED_QUEUE.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+    if captures.is_empty() { return None; }
+    let text_bytes: usize = captures.iter().map(|c| c.text.len()).sum();
+    let deletes = captures.iter().filter(|c| c.delete).count();
+    if !NATIVE_TYPED_LOGGED.swap(true, AcqRel) {
+        crate::log(&format!("phone keys: keyboardHandler queued text_bytes={text_bytes} deletes={deletes}"));
+    }
+    if text_bytes > 0 && !NATIVE_TEXT_LOGGED.swap(true, AcqRel) {
+        crate::log(&format!("phone keys: native typed text captured, bytes={text_bytes}"));
+    }
+    let events: Vec<serde_json::Value> = captures.into_iter()
+        .map(|c| serde_json::json!({ "text": c.text, "delete": c.delete })).collect();
+    Some(serde_json::Value::Array(events))
 }
 
 /// Points every `function` the launcher imports from `dll` at `detour`; its old value goes to
@@ -228,7 +328,8 @@ pub fn set(mode: u32) -> (bool, bool) {
              patch_import("xinput1_4.dll", "XInputGetState", game_pads as *mut c_void, &PADS_ORIGINAL) > 0)
         }
     });
-    MODE.store(mode, Release);
+    let old = MODE.swap(mode, AcqRel);
+    if (old & TYPING != 0) != (mode & TYPING != 0) { clear_typed_capture(); }
     got
 }
 
@@ -241,6 +342,7 @@ pub fn installed() -> bool {
 pub fn stop() {
     STOPPED.store(true, Release);
     MODE.store(0, Release);
+    clear_typed_capture();
 }
 
 #[cfg(test)]
@@ -265,6 +367,12 @@ mod tests {
         assert_eq!(filter_key(0x08, 0, TYPING), 0);
         assert_eq!(filter_key(0x1B, DOWN, TYPING), DOWN, "Escape stays with the game for native Back");
         assert_eq!(filter_key(0x1B, 0, TYPING), 0);
+        assert_eq!(filter_key(0x0D, DOWN, TYPING), DOWN, "Enter is never blocked: it submits the search normally");
+        assert_eq!(filter_key(0x0D, 0, TYPING), 0);
+        assert_eq!(filter_key(0xA1, DOWN, TYPING), 0, "Right Shift is the ergonomic phone backspace during typing");
+        filter_key(0xA1, 0, TYPING);
+        assert_eq!(filter_key(0xA0, DOWN, TYPING), DOWN, "Left Shift still works normally for capitals");
+        filter_key(0xA0, 0, TYPING);
         assert_eq!(filter_key(0x08, DOWN, BACK), 0);
         filter_key(0x08, 0, 0);
         assert_eq!(filter_key(0x26, DOWN, BACK | TYPING), DOWN, "arrows are the game's unless NAV");

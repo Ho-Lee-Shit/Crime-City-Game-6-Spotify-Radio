@@ -44,18 +44,20 @@ has(frame(), "Road trip")
 -- 4. the search: typing keys kept from the game, then back to it
 press({ "ENTER" })
 has(frame(), "Rechercher")
-has(frame(), "Xbox : A taper"); has(frame(), "PC : taper"); has(frame(), "Retour arrière quitte")
+has(frame(), "Xbox : A taper"); has(frame(), "PC : taper"); has(frame(), "Maj droite"); has(frame(), "Retour arrière quitte")
 assert(KEYS == 2, "search blocks typing keys only, leaving native Back to the game: " .. KEYS)
-press({ 0x44 }); press({ 0x41 }); press({ 0x46 }); press({ 0x54 })
+local block_typing_count = 0
+for _, e in ipairs(EMITS) do if e.p and e.p.cmd == "block_typing" then block_typing_count += 1 end end
+assert(block_typing_count > 0, "search asks ViceHook to block typing keys every frame")
+press({ 0x44 }); press({ 0x41 }); press({ 0x46 }); press({ 0x54 }) -- blocked at the ViceHook layer: no typing from VISE
+EV[APP .. ":glass"]({ typed = { { text = "daft", delete = false } } }) -- the native physical-key capture feeds the field
 has(frame(), "daft")
--- the visible two-cell BKSP button works from the gamepad keyboard
-for _ = 1, 3 do press({}, { "DPAD_DOWN" }) end
-for _ = 1, 7 do press({}, { "DPAD_RIGHT" }) end
-press({}, { "A" })
+-- gamepad X erases one character; the old BKSP button is gone, so OK cannot be mistaken for it
+press({}, { "X" })
 has(frame(), "daf")
-press({ 0x54 })
+EV[APP .. ":glass"]({ typed = { { text = "t", delete = false } } })
 has(frame(), "daft")
-press({ "ENTER" })
+press({ "ENTER" }) -- Enter stays unblocked and uses normal VISE input to submit
 assert(last_cmd() == "search" and EMITS[#EMITS].p.q == "daft")
 EV["spotify:list"]({ kind = "search", items = { { name = "One More Time", sub = "Daft Punk", uri = "spotify:track:1", context = "spotify:album:1" } } })
 has(frame(), "One More Time")
@@ -136,16 +138,22 @@ press_mnk("ENTER", "A") -- the first row: search, and nothing typed by the A
 EV["spotify:list"]({ kind = "playlists", items = { { name = "Late", sub = "", uri = "liked" } } }) -- a second, late answer
 assert(KEYS == 2, "a late playlists answer keeps the search open: " .. KEYS)
 has(frame(), "Xbox : A taper"); has(frame(), "PC : taper"); has(frame(), "Retour arrière quitte")
-for _ = 1, 45 do press({ 0x2E }) end -- PC Delete erases the old query without leaving search
+for _ = 1, 45 do EV[APP .. ":glass"]({ typed = { { text = "", delete = true } } }) end -- native Delete erases without Back
 assert(KEYS == 2, "still in search after Delete")
 press({ "ENTER" })
 press_mnk(0x41, "LB"); press_mnk(0x58, "X"); press_mnk("SPACE", "X"); press_mnk(0x59, "Y")
+EV[APP .. ":glass"]({ typed = { { text = "ax y", delete = false } } }) -- MNK keys were blocked, so only this arrives once
 has(frame(), "ax y")
 -- Backspace is no longer swallowed by search: the native phone gets it and closes through its own Back path
+local blocked_before_close = 0
+for _, e in ipairs(EMITS) do if e.p and e.p.cmd == "block_typing" then blocked_before_close += 1 end end
 press({ "BACKSPACE" })
 for _ = 1, 36 do TICK(1 / 30) end
 assert(PICTURE == nil and overlay() == "", "Backspace on search quits the phone through native Back")
 assert(KEYS == 0, "keys returned after native Back")
+local blocked_after_close = 0
+for _, e in ipairs(EMITS) do if e.p and e.p.cmd == "block_typing" then blocked_after_close += 1 end end
+assert(blocked_after_close >= blocked_before_close and blocked_after_close <= blocked_before_close + 1, "per-frame typing blocks stop with search; only the closing tick may still block")
 
 -- 17. the gear: settings, language and "keep keys from the game", kept in vise.storage
 launch()

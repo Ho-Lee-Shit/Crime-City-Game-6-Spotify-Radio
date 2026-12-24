@@ -28,7 +28,7 @@ Under **Station volume**, **Settings** has two independent dynamic bass controls
 
 ## Project history and included fixes
 
-The original **vi_radio** is by [c4k3ss](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) (MIT). **LimPack** built the in-phone Spotify app, the VISE integration and scripts, the phone-aware radio engine and the quiet-station audio fixes, and released them as [Spotify APP MOD v1.3.0](https://github.com/LimPack1/Spotify-app-mod-GTVI) (MIT). Version **0.5.1** merges that complete v1.3.0 tree with the earlier Crime City Game 6 Spotify Radio fork v0.4.x.
+The original **vi_radio** is by [c4k3ss](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) (MIT). **LimPack** built the in-phone Spotify app, the VISE integration and scripts, the phone-aware radio engine and the quiet-station audio fixes, and released them as [Spotify APP MOD v1.3.0](https://github.com/LimPack1/Spotify-app-mod-GTVI) (MIT). Version **0.5.2** merges that complete v1.3.0 tree with the earlier Crime City Game 6 Spotify Radio fork v0.4.x.
 
 ### Radio UI fixes carried forward from Ho-Lee-Shit v0.4.x
 
@@ -42,7 +42,7 @@ The original **vi_radio** is by [c4k3ss](https://github.com/c4k3ss/GTA-VI-Spotif
 
 - The whole in-phone app, settings, English/French app text, phone-screen rendering, keyboard handling and VISE integration.
 - The phone-aware radio station start/pause behavior and the `vi_spotify_routed` link.
-- LimPack's audio fixes: 7.1 capture using only the front pair, the game's mixer volume no longer counted twice, the raised peak gate, the softer station limiter, and phone-controlled station volume boost. The station audio path is unchanged in v0.5.1.
+- LimPack's audio fixes: 7.1 capture using only the front pair, the game's mixer volume no longer counted twice, the raised peak gate, the softer station limiter, and phone-controlled station volume boost. The station audio path is unchanged in v0.5.2.
 
 ### Intentionally not carried over
 
@@ -54,7 +54,7 @@ The earlier standalone v0.4.x build also added a separate fixed car EQ, bass/tre
 
 ## Requirements
 
-- **GTA VI, Xbox Series build 1.0.2.1**, on Windows 11. Upstream Spotify APP MOD targets VODKA and VISE; v0.5.1 was tested on Windows 11 with LARPMoreBetter and VISE 0.9.5. Windows 10 and Linux are untested.
+- **GTA VI, Xbox Series build 1.0.2.1**, on Windows 11. Upstream Spotify APP MOD targets VODKA and VISE; v0.5.2 was tested on Windows 11 with LARPMoreBetter and VISE 0.9.5. Windows 10 and Linux are untested.
 - **VISE 0.8.0 or newer** for the phone app. The complete release includes the official VISE **0.9.8** bundle; LimPack tested v1.3.0 with VISE 0.8.0–0.9.8. A radio-only install needs an ASI loader such as VISE or larp's `mods` folder.
 - The **Spotify desktop app** open on the PC. The web player and Spotify Connect from another device are not supported.
 - A **Spotify Premium** account for playback control.
@@ -64,7 +64,7 @@ The earlier standalone v0.4.x build also added a separate fixed car EQ, bass/tre
 
 ### Option A — complete bundle with VISE 0.9.8
 
-Download `CrimeCityGame6SpotifyRadio-v0.5.1-with-VISE-0.9.8.zip` and check it against `SHA256SUMS.txt`.
+Download `CrimeCityGame6SpotifyRadio-v0.5.2-with-VISE-0.9.8.zip` and check it against `SHA256SUMS.txt`.
 
 1. Close the game.
 2. Extract the zip. It contains a documentation folder and `mod-files/`.
@@ -87,7 +87,7 @@ The optional full bundle adds the official VISE 0.9.8 loader, its Luau engine, p
 
 ### Option B — mod only, or standalone radio
 
-- **Spotify APP MOD on an existing VISE:** download `CrimeCityGame6SpotifyRadio-v0.5.1-mod-only.zip`; copy its `mod-files/plugins/*` and `mod-files/scripts/*` over the corresponding folders of your VISE root. Do not copy a VISE core or replace `vise.ini`.
+- **Spotify APP MOD on an existing VISE:** download `CrimeCityGame6SpotifyRadio-v0.5.2-mod-only.zip`; copy its `mod-files/plugins/*` and `mod-files/scripts/*` over the corresponding folders of your VISE root. Do not copy a VISE core or replace `vise.ini`.
 - **Radio only:** download `vi_radio.zip` or `vi_radio.asi`, check the hash, and put `vi_radio.asi` in your loader's plugin folder (`larpMoreBetter\bin\plugins` here; larp's `mods` folder for that loader). Keep only one `vi_radio.*` loader binary. A `vi_radio.toml` with `auto_update = off` is recommended.
 
 ### First Spotify link
@@ -108,11 +108,11 @@ Open Spotify on the PC, then in game open the phone's *Spotify* tile → **Libra
 | Queue (view only) | ↑ ↓; Backspace leaves | D-pad ↑ ↓; B |
 | Select / back | Enter / Backspace or Esc | A / B |
 | Settings gear | ← from shuffle wraps to gear, Enter | D-pad ←, then A |
-| Search | type letters/digits/Space, Enter searches, Delete erases; Backspace keeps the game's native Back action and closes the phone | on-screen keyboard: A selects/types, X erases, Y searches, B exits; the wide BKSP key erases too |
+| Search | type letters/digits/Space; **Right Shift erases one character** (Delete also erases); Enter searches; Backspace keeps the game's native Back action and closes the phone | on-screen keyboard: A selects/types, X erases, Y searches, B exits |
 
 The Settings gear controls app language, whether the app withholds its keys from the game, Spotify account re-linking, station volume and bass boost. Settings include **Language** (English/French), **Keep keys from the game**, **Spotify account**, **Station volume** (Normal, +3, +6, +9 dB), **Bass boost · Car audio**, and **Bass boost · Headphones / earbuds** (each Off, +2 … +12 dB).
 
-While search is open, the mod blocks the game from receiving typing keys (letters such as Q/W/E/R/T, digits, Space and Enter) so it does not move the character or open gameplay shortcuts. Backspace, Escape and pad B are not hidden from the native phone page. Search and Settings footers show both Xbox and PC control hints.
+While search is open, the mod blocks the game from receiving typing keys (letters such as Q/W/E/R/T, digits, Space, Delete, Right Shift and punctuation) so it does not move the character or open gameplay shortcuts. Enter, Backspace, Escape and pad B are not hidden from the native phone page. Search and Settings footers show both Xbox and PC control hints.
 
 ### Radio
 
@@ -135,7 +135,7 @@ Settings are optional. Copy `vi_radio/asi/vi_radio.toml.example` to `vi_radio.to
 | `auto_update` | `off` | `off`, `ask` or `on`; default is off and updates target releases of Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio when enabled. Keep off unless a matching release asset exists. |
 | `auto_update_rc` | `off` | Release candidates: `off`, `on` or `ask`; never freer than `auto_update`. |
 
-The old v0.4.x `car_compensation`, `car_gain_db`, `car_bass_db`, `car_treble_db` and `verbose_log` options are not part of v0.5.1. `icon_rgba.bin` can still replace the built-in station icon by using a 256×256 RGBA image buffer; omit it to use the built-in Spotify icon. Existing `vi_radio.toml` and optional `icon_rgba.bin` can stay.
+The old v0.4.x `car_compensation`, `car_gain_db`, `car_bass_db`, `car_treble_db` and `verbose_log` options are not part of v0.5.2. `icon_rgba.bin` can still replace the built-in station icon by using a 256×256 RGBA image buffer; omit it to use the built-in Spotify icon. Existing `vi_radio.toml` and optional `icon_rgba.bin` can stay.
 
 ## Logs and troubleshooting
 
@@ -145,7 +145,7 @@ The old v0.4.x `car_compensation`, `car_gain_db`, `car_bass_db`, `car_treble_db`
 - **App is a flat overlay instead of on the 3D phone:** the mod did not find the phone screen in time; close/reopen the phone. Ensure the full v1.3.0+ `spotify_phone.asi` and `scripts/spotify_phone.luau` pair shipped in the release archive are both installed.
 - **App opens but play says to select Spotify:** music intentionally plays only through the in-game Spotify station; use earbuds or car radio. Spotify desktop must be open with Premium.
 - **Station is quiet:** set Spotify's own volume to 100%, Normalize volume on; raise radio volume in game and in Windows' volume mixer; then use gear → Settings → Station volume.
-- **The Vault changed?** It should not. The v0.5.1 log should name donor label `0xfd094486` and the donor icon key, not the Vault icon key `0x718dc4e912037335`. The hidden donor's text label is intentionally changed to Spotify; The Vault's text, icon and music are untouched.
+- **The Vault changed?** It should not. The v0.5.2 log should name donor label `0xfd094486` and the donor icon key, not the Vault icon key `0x718dc4e912037335`. The hidden donor's text label is intentionally changed to Spotify; The Vault's text, icon and music are untouched.
 - **Old car/bass settings have no effect:** those options belong to the old standalone 0.4.x fork and were deliberately not ported. See `vi_radio/NOTICE.md`.
 - **Another key-reading mod misbehaves:** phone Settings → **Keep keys from the game** → Off; your character may move while typing.
 - **Antivirus removed VISE's Luau engine:** restore `plugins\vise-luau.asi` from the official VISE bundle included in the complete package; without it scripts do not load.
@@ -153,7 +153,7 @@ The old v0.4.x `car_compensation`, `car_gain_db`, `car_bass_db`, `car_treble_db`
 
 ## Updates and source
 
-The release tag is **0.5.1**. It merges **LimPack Spotify APP MOD v1.3.0** (`b768a8d`) and the **Ho-Lee-Shit fork v0.4.1** (`b7d535a`). The canonical radio source is `vi_radio/asi/`; the canonical phone source is the repository root Rust crate and `scripts/spotify_phone.luau`. The old standalone v0.4.1 source remains in git history only.
+The release tag is **0.5.2**. It merges **LimPack Spotify APP MOD v1.3.0** (`b768a8d`) and the **Ho-Lee-Shit fork v0.4.1** (`b7d535a`). The canonical radio source is `vi_radio/asi/`; the canonical phone source is the repository root Rust crate and `scripts/spotify_phone.luau`. The old standalone v0.4.1 source remains in git history only.
 
 Radio updates are off by default. If enabled in `vi_radio.toml`, `vi_radio` queries GitHub releases of `Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio`; enable them only after a matching release is published. The complete package is self-contained and does not need a network update to use its included components.
 
@@ -169,14 +169,14 @@ cargo build --release                         # vi_radio.dll -> plugins\vi_radio
 cargo test                                    # radio crate tests
 ```
 
-The release's phone crate passed 11 library tests (2 ignored); the radio crate passed 74 tests (10 ignored). In v0.5.1, `spotify_phone.asi` is the rebuilt English-setup-page main-source binary and `vi_radio.asi` is the merged radio binary. Hashes for the published assets are in the release's `SHA256SUMS.txt`.
+The release's phone crate passed 12 library tests (2 ignored); the radio crate passed 76 tests (10 ignored). In v0.5.2, `spotify_phone.asi` is the rebuilt English-setup-page main-source binary and `vi_radio.asi` is the merged radio binary. Hashes for the published assets are in the release's `SHA256SUMS.txt`.
 
 ## Legal and privacy
 
 - **No game file or game code is distributed.** Single-player only; do not use mods online. The mods run in memory and restore their hooks on unload.
 - **Names and logos:** the Spotify name and logo (app icon and station icon) belong to Spotify AB and are used only to identify the service; they are not covered by the MIT license and imply no endorsement.
 - **Spotify Developer Terms:** Spotify's terms forbid apps that help capture streamed content, and its Developer Policy forbids synchronizing sound recordings with visual media. The mod plays your live Spotify stream inside a game's radio and saves nothing, but doing so **goes against those terms**. Spotify may act on your account or developer app. Use at your own risk, for personal non-commercial use only.
-- **Network:** the phone app contacts `https://accounts.spotify.com` for OAuth/PKCE sign-in and token renewal and `https://api.spotify.com/v1` for playback/library/search/volume; it opens the local-only page `http://127.0.0.1:8888` in your browser only while linking. It uses your own Client ID. The radio updater contacts GitHub only if explicitly enabled; it is off by default in v0.5.1. No telemetry is present.
+- **Network:** the phone app contacts `https://accounts.spotify.com` for OAuth/PKCE sign-in and token renewal and `https://api.spotify.com/v1` for playback/library/search/volume; it opens the local-only page `http://127.0.0.1:8888` in your browser only while linking. It uses your own Client ID. The radio updater contacts GitHub only if explicitly enabled; it is off by default in v0.5.2. No telemetry is present.
 - **Credentials:** your Client ID and refresh token are stored locally in `%APPDATA%\gta6-spotify-phone\` (`client_id.txt`, `refresh_token.txt`) in plain files; the access token stays in memory and is sent only to Spotify's API. Do not share those files. No password is requested or stored.
 - **Audio:** vi_radio captures only the Spotify app's audio through Windows per-process loopback for playback through the game and beat detection. Other apps and the microphone are not recorded. Nothing is saved to disk. The local browser page is bound only to `127.0.0.1`; the OAuth callback validates its random state and uses PKCE.
 - **Files written:** `%APPDATA%\gta6-spotify-phone\`; `scripts\spotify_phone\` (font copy and up to 100 covers); `plugins\vi_radio.log`, `vi_radio_state.json` and small state files next to the DLL. No game archives or saves are changed.
@@ -185,7 +185,7 @@ The release's phone crate passed 11 library tests (2 ignored); the radio crate p
 
 - **[LimPack](https://github.com/LimPack1/Spotify-app-mod-GTVI)** — Spotify APP MOD v1.3.0: the in-phone Spotify app, VISE integration, scripts, phone-aware radio engine and upstream audio changes. The merged source is built directly on LimPack's work; credit LimPack for the phone app and newer radio base.
 - **[c4k3ss](https://github.com/c4k3ss/GTA-VI-Spotify-Radio)** — the original VI Radio: station clone, text hooks, audio capture, icon system, update system and foundational game research.
-- **Ho-Lee-Shit / Crime City Game 6 Spotify Radio fork contributors** — donor-row station label and icon fix that leaves The Vault untouched, title/artist setup ordering, English localhost setup page, merged source and 0.5.1 packaging.
+- **Ho-Lee-Shit / Crime City Game 6 Spotify Radio fork contributors** — donor-row station label and icon fix that leaves The Vault untouched, title/artist setup ordering, English localhost setup page, merged source and 0.5.2 packaging.
 - [kunaiss/GTA-6-Custom-Radio-Station](https://github.com/kunaiss/GTA-6-Custom-Radio-Station) — reference for the custom station-label approach.
 - [VI-Patch](https://github.com/ZiZc3/VI-Patch) — research reference.
 - [larp](https://github.com/larpcity/larp) — PC runtime and mod loading.

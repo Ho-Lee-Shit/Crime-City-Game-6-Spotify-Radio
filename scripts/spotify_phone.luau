@@ -10,7 +10,7 @@
 -- A / Enter = select, B / Backspace = back. The app opens from its tile on the phone.
 -- The player's buttons go round: ← from shuffle reaches the gear (settings), the progress bar and the heart.
 
-local VERSION = "1.3.1"
+local VERSION = "1.3.2"
 -- State is read locally by the .asi (Windows media controls, < 1 ms, no
 -- network), so polling only while the app is open costs next to nothing.
 local POLL_SECONDS = 1.5
@@ -74,7 +74,7 @@ local KEYS = {
     { "a", "b", "c", "d", "e", "f", "g", "h", "i", "j" },
     { "k", "l", "m", "n", "o", "p", "q", "r", "s", "t" },
     { "u", "v", "w", "x", "y", "z", "0", "1", "2", "3" },
-    { "4", "5", "6", "7", "8", "9", "esp", "BKSP", "OK" }, -- BKSP is two keys wide
+    { "4", "5", "6", "7", "8", "9", "esp", "OK" }, -- OK fills the three remaining key cells
 }
 local MAX_QUERY = 40
 local query = ""
@@ -736,7 +736,7 @@ local function draw_search(X: number, Y: number, W: number, H: number)
         for c = 1, #row do
             local k = row[c]
             local y = top + (r - 1) * kh
-            local w = if k == "BKSP" then kw * 2 else kw
+            local w = if k == "OK" then kw * 3 else kw
             local sel = r == ky and c == kx
             rect(x + 2, y + 2, w - 4, kh - 4, if k == "OK" then GREEN elseif sel then WHITE else CARD, 4)
             local col = if k == "OK" or sel then BLACK else WHITE
@@ -750,10 +750,12 @@ local function draw_search(X: number, Y: number, W: number, H: number)
     local hy = top + #KEYS * kh + 8
     local xb = L("Xbox : A taper  X effacer  Y chercher  B quitter", "Xbox: A type  X erase  Y search  B exit")
     local pc = L("PC : taper  Entrée chercher  Suppr effacer", "PC: type  Enter search  Del erase")
+    local pc_erase = L("PC : Pour effacer, appuyez sur Maj droite", "PC: For backspace, press Right Shift")
     local pc_back = L("PC : Retour arrière quitte le téléphone", "PC: Backspace exits the phone")
     text(X + W / 2, hy, fit(xb, F.small, W - 2 * pad), GREY, F.small, 1)
     text(X + W / 2, hy + H * 0.032, fit(pc, F.small, W - 2 * pad), GREY, F.small, 1)
-    text(X + W / 2, hy + H * 0.064, fit(pc_back, F.small, W - 2 * pad), GREY, F.small, 1)
+    text(X + W / 2, hy + H * 0.064, fit(pc_erase, F.small, W - 2 * pad), GREY, F.small, 1)
+    text(X + W / 2, hy + H * 0.096, fit(pc_back, F.small, W - 2 * pad), GREY, F.small, 1)
 end
 
 local function draw_login(X: number, Y: number, W: number, H: number)
@@ -1069,8 +1071,20 @@ local function close_app()
     close_now()
 end
 
+-- Characters captured natively while ViceHook blocks the same keys from VISE's input API. The phone worker
+-- delivers them on the existing glass event; queue them until handle_search on the next tick.
+local native_typed: { any } = {}
+
 vise.events.on("spotify:glass", function(p: any)
     if type(p) ~= "table" then
+        return
+    end
+    if type(p.typed) == "table" then
+        if visible and closing <= 0 and screen == "search" then
+            for _, item in ipairs(p.typed) do
+                if type(item) == "table" then table.insert(native_typed, item) end
+            end
+        end
         return
     end
     if type(p.fonts) == "table" then
@@ -1134,20 +1148,36 @@ local function submit_search()
     end
 end
 
--- Search field: a real keyboard types straight in (letters, digits, space),
--- a gamepad uses the on-screen keyboard. Keys are only polled on this screen.
+-- Search field: on the native phone the separately captured text feed types; Enter is never blocked and
+-- comes straight from VISE input. A gamepad uses the on-screen keyboard. The overlay fallback uses VISE's
+-- input API directly here.
 local function handle_search(up: boolean, down: boolean, left: boolean, right: boolean)
     local input = vise.input
-    for vk = 0x41, 0x5A do -- A..Z
-        if input.just_pressed(vk) then type_char(string.char(vk + 32)) end
+    for _, typed in ipairs(native_typed) do
+        if screen ~= "search" then break end
+        if typed.delete == true then
+            query = string.sub(query, 1, -2)
+        end
+        if type(typed.text) == "string" and typed.text ~= "" then
+            local room = MAX_QUERY - #query
+            if room > 0 then
+                query ..= string.sub(typed.text, 1, room)
+            end
+        end
     end
-    for vk = 0x30, 0x39 do -- 0..9
-        if input.just_pressed(vk) then type_char(string.char(vk)) end
+    table.clear(native_typed)
+    if not native_page then
+        for vk = 0x41, 0x5A do -- A..Z
+            if input.just_pressed(vk) then type_char(string.char(vk + 32)) end
+        end
+        for vk = 0x30, 0x39 do -- 0..9
+            if input.just_pressed(vk) then type_char(string.char(vk)) end
+        end
+        for vk = 0x60, 0x69 do -- numpad 0..9
+            if input.just_pressed(vk) then type_char(string.char(vk - 0x30)) end
+        end
+        if input.just_pressed("SPACE") then type_char(" ") end
     end
-    for vk = 0x60, 0x69 do -- numpad 0..9
-        if input.just_pressed(vk) then type_char(string.char(vk - 0x30)) end
-    end
-    if input.just_pressed("SPACE") then type_char(" ") end
     -- On the native phone page, Escape and Backspace are deliberately left visible to the game: its
     -- own Back action closes the phone. The script only backs out in the overlay fallback.
     if not native_page and input.just_pressed("ESCAPE") then
@@ -1158,10 +1188,13 @@ local function handle_search(up: boolean, down: boolean, left: boolean, right: b
         if query == "" then screen = "library" else query = string.sub(query, 1, -2) end
         return
     end
-    if input.just_pressed(0x2E) then -- PC Delete: delete text without invoking the game's Back action
-        query = string.sub(query, 1, -2)
-        return
+    if not native_page then
+        if input.just_pressed(0x2E) then -- overlay fallback: Delete does not invoke the game's Back action
+            query = string.sub(query, 1, -2)
+            return
+        end
     end
+    -- Enter is deliberately never in TYPING: it stays available to normal input and submits here.
     if input.just_pressed("ENTER") then
         submit_search()
         return
@@ -1176,8 +1209,6 @@ local function handle_search(up: boolean, down: boolean, left: boolean, right: b
         local k = KEYS[ky][kx]
         if k == "OK" then
             submit_search()
-        elseif k == "BKSP" then
-            query = string.sub(query, 1, -2)
         else
             type_char(if k == "esp" then " " else k)
         end
@@ -1529,6 +1560,12 @@ vise.on_tick(function(dt: number)
         if closing <= 0 then
             close_now()
         end
+    end
+    -- Native typing protection through ViceHook (the layer LMB actually reads). blockGameKey lasts for one
+    -- frame, so ask again every tick while Search is open. Only TYPING keys are blocked; Backspace, Escape,
+    -- the mouse and every other key stay with the game. No OS-wide hook is involved.
+    if visible and closing <= 0 and native_page and wants_phone() and block_keys and screen == "search" then
+        vise.events.emit("spotify:cmd", { cmd = "block_typing" })
     end
     if visible and closing <= 0 then
         watch_keyboard()
