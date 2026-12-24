@@ -10,7 +10,7 @@
 -- A / Enter = select, B / Backspace = back. The app opens from its tile on the phone.
 -- The player's buttons go round: ← from shuffle reaches the gear (settings), the progress bar and the heart.
 
-local VERSION = "1.3.0"
+local VERSION = "1.3.1"
 -- State is read locally by the .asi (Windows media controls, < 1 ms, no
 -- network), so polling only while the app is open costs next to nothing.
 local POLL_SECONDS = 1.5

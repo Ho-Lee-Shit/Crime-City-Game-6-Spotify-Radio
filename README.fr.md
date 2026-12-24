@@ -11,7 +11,7 @@
 > [Spotify APP MOD](https://github.com/LimPack1/Spotify-app-mod-GTVI) de LimPack et le
 > [fork Crime City Game 6 Spotify Radio](https://github.com/Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio).
 > La version contient l'appli de téléphone, le moteur radio et les corrections audio de LimPack, ainsi que les
-> corrections d'interface de la version 0.5.0 : The Vault garde son nom et son icône, tandis que la ligne donneuse
+> corrections d'interface de la version 0.5.1 : The Vault garde son nom et son icône, tandis que la ligne donneuse
 > cachée fournit le libellé et l'icône de Spotify. La page locale de configuration est aussi traduite en anglais.
 > Les réglages d'égalisation, de basses/aigus et de gain de loudness de l'ancienne version autonome ne sont
 > volontairement pas repris. **LimPack** doit être crédité pour l'appli et la base radio fusionnée ; la radio

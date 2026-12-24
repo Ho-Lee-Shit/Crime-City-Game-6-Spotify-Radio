@@ -1,4 +1,33 @@
-# Crime City Game 6 Spotify Radio + Spotify APP MOD — v0.5.0
+# v0.5.1
+
+Separate bass boost for car and headphones, a fixed radio wheel icon, and Spotify volume is now restored when the game exits.
+
+## Added
+- Separate bass boost settings for **Car audio** and **Headphones / earbuds** under Phone Settings > Station volume. Each is saved independently: Off, +2, +4, +6, +8, +10 or +12 dB.
+- Stereo low-shelf DSP in `vi_radio`, with exact bypass at Off and soft limiting when active.
+- Native exports `vi_inject_bass_car` and `vi_inject_bass_earbuds`.
+
+## Fixed
+- Car speakers and in-game headphones/earbuds no longer share a bass curve. The car setting applies in vehicles, and the headphones setting applies everywhere else.
+- Bass settings persist in VISE storage (`bass_car`, `bass_earbuds`) and are resent when the phone opens or reconnects.
+- Radio wheel now shows the Spotify icon instead of the Mud Club donor placeholder, including after delayed UI invalidation.
+- Spotify's Windows mixer volume is restored on game exit, even when LMB's Job Object refuses process breakaway.
+- The exit guard no longer opens a temporary PowerShell console. WMI now starts `rundll32` directly.
+
+## Changed
+- Bass boost is opt-in. The old v0.4.x static car EQ and fixed gain remain excluded.
+- The Vault is unchanged. The donor is still the hidden Thrillbilly Mud Club row.
+- Release bundles and checksums updated for v0.5.1.
+
+## Testing
+- Native injector suite: 76 passed.
+- Phone crate and Luau runtime suites: passed.
+- Runtime: bass values reach the injector, donor label is retargeted, Vault untouched.
+- Runtime: out-of-job `rundll32` guard survived game exit, restored Spotify to 1.00 and deleted the recovery file.
+
+---
+
+## v0.5.0: first merged phone + radio release
 
 Version 0.5.0 is the first merged release combining the Ho-Lee-Shit Crime City Game 6 Spotify Radio fork and [LimPack's Spotify APP MOD v1.3.0](https://github.com/LimPack1/Spotify-app-mod-GTVI). The package combines the in-phone Spotify app with the radio's station-label and icon fix, and leaves LimPack's audio path in place.
 
