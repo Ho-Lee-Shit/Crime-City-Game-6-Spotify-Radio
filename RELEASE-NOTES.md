@@ -1,11 +1,10 @@
 # v0.6.0
 
 ## Added
-- Party mode is available in Settings beneath the bass boost settings. It is an experimental On/Off setting, and your choice is saved.
-- Party mode affects outside-car playback only and is inactive inside a vehicle.
-- Party mode shows a small red warning underneath it: “experimental, may not work as intended”.
+- **Audio Processing Improvements:** Introduced several changes and improvements to the audio processing system itself. These changes aim to improve overall audio handling, processing behaviour, and reliability.
+- **Experimental Party Mode:** Added a new experimental feature called Party Mode. The goal is to experiment with boosting external audio and detecting when the player is no longer inside the vehicle. This feature is still a work in progress, and its behaviour may be inconsistent. Use at your own risk!
 
 ## Fixed
-- Loud settings no longer cause audio clipping.
-- Bass no longer becomes painfully loud at high settings.
-- Bass is restored in normal playback and Party mode.
+- **Audio Clipping:** Fixed an issue where audio would begin clipping when using gain settings above 4 dB.
+- **Bass Clipping:** Fixed bass distortion and clipping caused by an incorrectly implemented audio limiter.
+- **Bass Processing Regression:** Resolved a series of bugs introduced during previous fixes. One fix ended up causing another issue, which was subsequently fixed but introduced yet another problem. After several rounds of debugging, bass processing should now be working correctly again.
