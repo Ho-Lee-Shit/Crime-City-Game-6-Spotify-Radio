@@ -85,6 +85,8 @@ static GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 /// Bass boost in dB (f32 bits): separate for the player's car speakers and for headphones / earbuds.
 static BASS_CAR_DB: AtomicU32 = AtomicU32::new(0);
 static BASS_EARBUDS_DB: AtomicU32 = AtomicU32::new(0);
+/// Party mode: experimental +50 dB input drive in the existing outside-car gain stage, with its own true-peak limiter.
+static PARTY_MODE: AtomicBool = AtomicBool::new(false);
 /// A local file's loudness gain as applied now (dB, f32 bits), ramping to loud::target_db().
 static NORM_DB: AtomicU32 = AtomicU32::new(0);
 /// Headroom of the carrier song last written over (f32 bits, NaN = none yet), for the log.
@@ -309,12 +311,382 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     W.store(w, Ordering::Release);
 }
 
-/// A boosted sample kept under full scale: as it is up to 0.7 (-3 dB), then bent toward 1 instead of clipped.
-fn soft_limit(x: f32) -> f32 {
-    const K: f32 = 0.7;
-    let a = x.abs();
-    if a <= K { x } else { (K + (1.0 - K) * ((a - K) / (1.0 - K)).tanh()).copysign(x) }
+const PARTY_BOOST: f32 = 316.227_75;     // EXPERIMENTAL +50 dB in the same gain stage as Station volume
+const PARTY_TRUE_PEAK_CEILING: f32 = 0.94; // Party final true-peak target, same conservative headroom as ordinary
+const ORDINARY_TRUE_PEAK_CEILING: f32 = 0.94; // ordinary path final true-peak guard; still below full scale
+/// The ordinary final guard should be rare: slow + fast low-band stages do the bass work before recombination.
+const SAFETY_LOOKAHEAD: usize = 192;     // 4 ms at 48 kHz
+const SAFETY_RELEASE: f32 = 0.001;       // 1/e recovery about 21 ms; no long hold after a transient
+/// Party mode protection is intentionally left unchanged while ordinary bass is redesigned.
+const PARTY_LOOKAHEAD: usize = 192;      // 4 ms at 48 kHz
+const FINE_XOVER_HZ: f32 = 160.0;         // keep 150-280 Hz punch outside the sub-bass dynamics band
+const FINE_XOVER_TAPS: usize = 513;       // longer symmetric filter keeps a clean low/high transition at 160 Hz
+// Transparent frequency-selective dynamics. Ordinary radio and Party each own separate instances of these stages.
+const NORMAL_LOW_CEILING: f32 = 0.95;
+const NORMAL_HIGH_CEILING: f32 = 0.50;
+const NORMAL_LOW_RELEASE: f32 = 0.0008;   // 1/e recovery about 26 ms: do not waveform-ride the bass
+const NORMAL_HIGH_RELEASE: f32 = 0.0008;
+// Party is currently tuned for bass balance first; these are independent of the ordinary constants above.
+const PARTY_LOW_CEILING: f32 = 0.95;
+const PARTY_HIGH_CEILING: f32 = 0.50;
+const PARTY_LOW_RELEASE: f32 = 0.0008;
+const PARTY_HIGH_RELEASE: f32 = 0.0008;
+const PARTY_HIGH_MAKEUP: f32 = 1.0;       // no high-band tilt: bass fundamentals stay stronger than mids/highs
+const PARTY_LOW_MIX: f32 = 1.0;           // no low-band attenuation after limiting
+const PARTY_FINAL_RELEASE: f32 = 0.001;   // final guard 1/e recovery about 21 ms
+/// The linear-phase split is for dynamics only. Recombining the two bands reconstructs the delayed input exactly.
+const XOVER_TAPS: usize = 257;           // odd, symmetric; 5.3 ms total span, 2.67 ms group delay
+const XOVER_HZ: f64 = 280.0;
+/// Ordinary low-band sample allocation: 0.92 leaves margin below the 0.94 final true-peak target.
+const LOW_MIX_CEILING: f32 = 0.92;
+/// Slow bass-level control: acts on the smoothed rectified envelope, not individual samples.
+const LOW_COMP_THRESHOLD: f32 = 0.80;
+const LOW_COMP_RATIO: f32 = 8.0;
+const LOW_COMP_ATTACK: f32 = 0.002600;   // 8 ms time constant at 48 kHz
+const LOW_COMP_RELEASE: f32 = 0.0001736; // 120 ms time constant at 48 kHz
+const LOW_COMP_AUTO_MAKEUP: f32 = 0.25;  // return 25% of the slow stage's own reduction as smooth makeup
+const LOW_BASS_MAKEUP_DB_PER_DB: f32 = 0.25; // calibrated low-band makeup: +3 dB at Station +9/bass +12, +0 at bass Off
+const LOW_BASS_MAKEUP_START_DB: f32 = 6.0;   // progressive gain staging: only the highest Station setting gets it
+const LOW_BASS_MAKEUP_FULL_DB: f32 = 9.0;
+const LOW_LOOKAHEAD: usize = 96;         // 2 ms fast peak lookahead, applied equally to low and high
+const LOW_RELEASE: f32 = 0.0012;         // fast-stage 1/e recovery about 17 ms
+const LIMIT_MAX_LOOKAHEAD: usize = 192;
+
+const TP_PHASES: usize = 8;
+const TP_TAPS: usize = 24;
+const TP_DELAY: usize = 12; // causal interpolator group delay, in native 48 kHz samples (rounded up)
+
+/// 8x polyphase windowed-sinc interpolator, used only for peak detection. Its causal low-pass has a linear-phase
+/// delay of (TP_PHASES*TP_TAPS-1)/(2*TP_PHASES) native samples.
+fn tp_coefficients() -> &'static [[f32; TP_TAPS]; TP_PHASES] {
+    static COEFF: std::sync::OnceLock<[[f32; TP_TAPS]; TP_PHASES]> = std::sync::OnceLock::new();
+    COEFF.get_or_init(|| {
+        let length = TP_PHASES * TP_TAPS;
+        let center = (length - 1) as f64 / 2.0;
+        let mut h = [0.0f64; 256]; // TP_PHASES * TP_TAPS = 192; fixed-size scratch for const generic-free init
+        for (n, slot) in h[..length].iter_mut().enumerate() {
+            let x = (n as f64 - center) / TP_PHASES as f64;
+            let sinc = if x.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+            let a = 2.0 * std::f64::consts::PI * n as f64 / (length - 1) as f64;
+            let blackman = 0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos();
+            *slot = sinc * blackman;
+        }
+        let sum: f64 = h[..length].iter().sum();
+        let mut out = [[0.0f32; TP_TAPS]; TP_PHASES];
+        for phase in 0..TP_PHASES {
+            for k in 0..TP_TAPS { out[phase][k] = (h[k * TP_PHASES + phase] * TP_PHASES as f64 / sum) as f32; }
+        }
+        out
+    })
 }
+
+/// Oversampled inter-sample peak detector. Every input sample produces eight band-limited interpolated values per
+/// channel; the limiter uses the maximum, not just the magnitudes of stored samples.
+struct TruePeakDetector { l: [f32; TP_TAPS], r: [f32; TP_TAPS], pos: usize }
+impl TruePeakDetector {
+    const fn new() -> Self { Self { l: [0.0; TP_TAPS], r: [0.0; TP_TAPS], pos: 0 } }
+    fn push(&mut self, l: f32, r: f32) -> f32 {
+        let c = tp_coefficients();
+        let at = self.pos;
+        self.l[at] = l; self.r[at] = r;
+        self.pos = (at + 1) % TP_TAPS;
+        let mut peak = 0.0f32;
+        for weights in c {
+            let (mut sl, mut sr) = (0.0f32, 0.0f32);
+            let mut index = at; // newest sample first for this output phase
+            for &coefficient in weights {
+                sl += self.l[index] * coefficient;
+                sr += self.r[index] * coefficient;
+                index = if index == 0 { TP_TAPS - 1 } else { index - 1 };
+            }
+            peak = peak.max(sl.abs()).max(sr.abs());
+        }
+        peak
+    }
+}
+
+/// Stereo-linked lookahead gain-riding protection driven by oversampled peaks, not individual sample magnitudes.
+/// Party mode and the ordinary final guard each own an independent instance with their own tuning.
+struct TruePeakLimiter {
+    delay_l: [f32; LIMIT_MAX_LOOKAHEAD],
+    delay_r: [f32; LIMIT_MAX_LOOKAHEAD],
+    peaks: [f32; LIMIT_MAX_LOOKAHEAD], // oversampled peak estimate for each slot in the lookahead window
+    pos: usize,
+    gain: f32,
+    primed: bool,
+    window: usize,
+    release: f32,
+    ceiling: f32,
+    detector: TruePeakDetector,
+}
+impl TruePeakLimiter {
+    const fn tuned(window: usize, release: f32, ceiling: f32) -> Self {
+        Self { delay_l: [0.0; LIMIT_MAX_LOOKAHEAD], delay_r: [0.0; LIMIT_MAX_LOOKAHEAD],
+               peaks: [0.0; LIMIT_MAX_LOOKAHEAD], pos: 0, gain: 1.0, primed: false,
+               window, release, ceiling, detector: TruePeakDetector::new() }
+    }
+    const fn safety() -> Self { Self::tuned(SAFETY_LOOKAHEAD, SAFETY_RELEASE, ORDINARY_TRUE_PEAK_CEILING) }
+    const fn normal_low() -> Self { Self::tuned(PARTY_LOOKAHEAD, NORMAL_LOW_RELEASE, NORMAL_LOW_CEILING) }
+    const fn normal_high() -> Self { Self::tuned(PARTY_LOOKAHEAD, NORMAL_HIGH_RELEASE, NORMAL_HIGH_CEILING) }
+    const fn party() -> Self { Self::tuned(PARTY_LOOKAHEAD, PARTY_FINAL_RELEASE, PARTY_TRUE_PEAK_CEILING) }
+    const fn party_low() -> Self { Self::tuned(PARTY_LOOKAHEAD, PARTY_LOW_RELEASE, PARTY_LOW_CEILING) }
+    const fn party_high() -> Self { Self::tuned(PARTY_LOOKAHEAD, PARTY_HIGH_RELEASE, PARTY_HIGH_CEILING) }
+    fn reset(&mut self) { *self = Self::tuned(self.window, self.release, self.ceiling); }
+    #[inline]
+    fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let peak = self.detector.push(l, r);
+        let mut window_peak = peak;
+        for &previous in &self.peaks[..self.window] {
+            if previous > window_peak { window_peak = previous; }
+        }
+        let desired = if window_peak > self.ceiling { self.ceiling / window_peak } else { 1.0 };
+        let at = self.pos;
+        let (left, right) = (self.delay_l[at], self.delay_r[at]);
+        // The oversampled detector has ~12 samples of causal group delay. The estimate that belongs to the delayed
+        // sample being emitted is therefore TP_DELAY slots ahead of the raw delay slot at this moment.
+        let aligned_peak = self.peaks[(at + TP_DELAY) % self.window];
+        let safe_gain = if aligned_peak > self.ceiling { self.ceiling / aligned_peak } else { 1.0 };
+        if !self.primed {
+            self.gain = desired.min(safe_gain);
+            self.primed = true;
+        } else if desired < self.gain {
+            self.gain = (self.gain - 1.0 / self.window as f32).max(desired);
+        } else {
+            self.gain += (desired - self.gain) * self.release;
+            if self.gain > desired { self.gain = desired; }
+        }
+        if self.gain > safe_gain { self.gain = safe_gain; }
+        self.delay_l[at] = l; self.delay_r[at] = r;
+        self.peaks[at] = peak;
+        self.pos = (at + 1) % self.window;
+        (left * self.gain, right * self.gain)
+    }
+}
+
+fn lowpass_coefficients() -> &'static [f32; XOVER_TAPS] {
+    static COEFF: std::sync::OnceLock<[f32; XOVER_TAPS]> = std::sync::OnceLock::new();
+    COEFF.get_or_init(|| {
+        let mut h = [0.0f64; XOVER_TAPS];
+        let center = (XOVER_TAPS / 2) as isize;
+        for (i, slot) in h.iter_mut().enumerate() {
+            let n = i as isize - center;
+            let sinc = if n == 0 { 2.0 * XOVER_HZ / SR } else {
+                (2.0 * std::f64::consts::PI * XOVER_HZ * n as f64 / SR).sin()
+                    / (std::f64::consts::PI * n as f64)
+            };
+            let a = 2.0 * std::f64::consts::PI * i as f64 / (XOVER_TAPS - 1) as f64;
+            let blackman = 0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos(); // low sidelobes; linear phase
+            *slot = sinc * blackman;
+        }
+        let sum: f64 = h.iter().sum();
+        let mut out = [0.0f32; XOVER_TAPS];
+        for (dst, src) in out.iter_mut().zip(h) { *dst = (src / sum) as f32; }
+        out
+    })
+}
+
+/// Linear-phase complementary low/high splitter. High = delayed input - low, so low + high reproduces the
+/// delayed input exactly. Both bands have the same 2.67 ms delay; there is no phase mismatch between them.
+struct BandSplit {
+    left: [f32; XOVER_TAPS],
+    right: [f32; XOVER_TAPS],
+    pos: usize,
+}
+impl BandSplit {
+    const fn new() -> Self { Self { left: [0.0; XOVER_TAPS], right: [0.0; XOVER_TAPS], pos: 0 } }
+    fn reset(&mut self) { *self = Self::new(); }
+    #[inline]
+    fn process(&mut self, l: f32, r: f32) -> (f32, f32, f32, f32) {
+        let c = lowpass_coefficients();
+        let pos = self.pos;
+        self.left[pos] = l; self.right[pos] = r;
+        let (mut low_l, mut low_r) = (0.0f32, 0.0f32);
+        let mut index = pos;
+        for &coefficient in c {
+            low_l += self.left[index] * coefficient;
+            low_r += self.right[index] * coefficient;
+            index = if index == 0 { XOVER_TAPS - 1 } else { index - 1 };
+        }
+        // Symmetric FIR: output is aligned with input delayed by the centre tap.
+        let delayed_at = (pos + XOVER_TAPS - XOVER_TAPS / 2) % XOVER_TAPS;
+        let (delayed_l, delayed_r) = (self.left[delayed_at], self.right[delayed_at]);
+        self.pos = (pos + 1) % XOVER_TAPS;
+        (low_l, low_r, delayed_l - low_l, delayed_r - low_r)
+    }
+}
+
+/// Party-only linear-phase split. It is intentionally independent of the ordinary 280 Hz crossover and its state.
+fn party_lowpass_coefficients() -> &'static [f32; FINE_XOVER_TAPS] {
+    static COEFF: std::sync::OnceLock<[f32; FINE_XOVER_TAPS]> = std::sync::OnceLock::new();
+    COEFF.get_or_init(|| {
+        let mut h = [0.0f64; FINE_XOVER_TAPS];
+        let center = (FINE_XOVER_TAPS / 2) as isize;
+        for (i, slot) in h.iter_mut().enumerate() {
+            let n = i as isize - center;
+            let sinc = if n == 0 { 2.0 * FINE_XOVER_HZ as f64 / SR } else {
+                (2.0 * std::f64::consts::PI * FINE_XOVER_HZ as f64 * n as f64 / SR).sin()
+                    / (std::f64::consts::PI * n as f64)
+            };
+            let a = 2.0 * std::f64::consts::PI * i as f64 / (FINE_XOVER_TAPS - 1) as f64;
+            *slot = sinc * (0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos());
+        }
+        let sum: f64 = h.iter().sum();
+        let mut out = [0.0f32; FINE_XOVER_TAPS];
+        for (dst, src) in out.iter_mut().zip(h) { *dst = (src / sum) as f32; }
+        out
+    })
+}
+
+struct PartyBandSplit { left: [f32; FINE_XOVER_TAPS], right: [f32; FINE_XOVER_TAPS], pos: usize }
+impl PartyBandSplit {
+    const fn new() -> Self { Self { left: [0.0; FINE_XOVER_TAPS], right: [0.0; FINE_XOVER_TAPS], pos: 0 } }
+    fn reset(&mut self) { *self = Self::new(); }
+    #[inline]
+    fn process(&mut self, l: f32, r: f32) -> (f32, f32, f32, f32) {
+        let c = party_lowpass_coefficients();
+        let pos = self.pos;
+        self.left[pos] = l; self.right[pos] = r;
+        let (mut low_l, mut low_r) = (0.0f32, 0.0f32);
+        let mut index = pos;
+        for &coefficient in c {
+            low_l += self.left[index] * coefficient;
+            low_r += self.right[index] * coefficient;
+            index = if index == 0 { FINE_XOVER_TAPS - 1 } else { index - 1 };
+        }
+        let delayed_at = (pos + FINE_XOVER_TAPS - FINE_XOVER_TAPS / 2) % FINE_XOVER_TAPS;
+        let (delayed_l, delayed_r) = (self.left[delayed_at], self.right[delayed_at]);
+        self.pos = (pos + 1) % FINE_XOVER_TAPS;
+        (low_l, low_r, delayed_l - low_l, delayed_r - low_r)
+    }
+}
+
+/// Stage A: slow, stereo-linked bass compressor. The rectified low-band envelope smooths across waveform cycles;
+/// 8 ms attack preserves the initial transient, 120 ms release recovers without pumping. It controls sustained bass
+/// level before the fast peak catcher. A quarter of its own gain reduction is returned as smooth makeup: a standard
+/// auto-makeup gain-staging step, so higher drive does not simply become quieter.
+struct LowBandCompressor { envelope: f32, gain: f32 }
+impl LowBandCompressor {
+    const fn new() -> Self { Self { envelope: 0.0, gain: 1.0 } }
+    fn reset(&mut self) { *self = Self::new(); }
+    #[inline]
+    fn process(&mut self, low_l: f32, low_r: f32, bass_makeup_gain: f32) -> (f32, f32) {
+        let detector = low_l.abs().max(low_r.abs());
+        let env_coeff = if detector > self.envelope { LOW_COMP_ATTACK } else { LOW_COMP_RELEASE };
+        self.envelope += (detector - self.envelope) * env_coeff;
+        let desired = if self.envelope > LOW_COMP_THRESHOLD {
+            ((LOW_COMP_THRESHOLD + (self.envelope - LOW_COMP_THRESHOLD) / LOW_COMP_RATIO) / self.envelope).min(1.0)
+        } else { 1.0 };
+        let gain_coeff = if desired < self.gain { LOW_COMP_ATTACK } else { LOW_COMP_RELEASE };
+        self.gain += (desired - self.gain) * gain_coeff;
+        self.gain = self.gain.clamp(0.0, 1.0);
+        let makeup_gain = self.gain.powf(1.0 - LOW_COMP_AUTO_MAKEUP) * bass_makeup_gain;
+        (low_l * makeup_gain, low_r * makeup_gain)
+    }
+}
+
+/// Stage B: fast frequency-selective lookahead limiter for genuinely excessive low-band peaks. It delays BOTH
+/// low and high by the same lookahead (96 samples), so recombination is aligned and the bound belongs to the
+/// exact high-band samples being emitted. The allowed gain interval is sign-aware: opposite-sign low/high samples
+/// can cancel a little, allowing more bass while still proving |limited_low + high| <= ceiling.
+struct LowBandPeakLimiter {
+    delay_low_l: [f32; LIMIT_MAX_LOOKAHEAD],
+    delay_low_r: [f32; LIMIT_MAX_LOOKAHEAD],
+    delay_high_l: [f32; LIMIT_MAX_LOOKAHEAD],
+    delay_high_r: [f32; LIMIT_MAX_LOOKAHEAD],
+    lower: [f32; LIMIT_MAX_LOOKAHEAD],
+    upper: [f32; LIMIT_MAX_LOOKAHEAD],
+    pos: usize,
+    gain: f32,
+    primed: bool,
+    window: usize,
+    release: f32,
+    ceiling: f32,
+}
+impl LowBandPeakLimiter {
+    const fn new() -> Self {
+        Self { delay_low_l: [0.0; LIMIT_MAX_LOOKAHEAD], delay_low_r: [0.0; LIMIT_MAX_LOOKAHEAD],
+               delay_high_l: [0.0; LIMIT_MAX_LOOKAHEAD], delay_high_r: [0.0; LIMIT_MAX_LOOKAHEAD],
+               lower: [0.0; LIMIT_MAX_LOOKAHEAD], upper: [1.0; LIMIT_MAX_LOOKAHEAD], pos: 0, gain: 1.0, primed: false,
+               window: LOW_LOOKAHEAD, release: LOW_RELEASE, ceiling: LOW_MIX_CEILING }
+    }
+    fn reset(&mut self) { *self = Self::new(); }
+    #[inline]
+    fn process(&mut self, low_l: f32, low_r: f32, high_l: f32, high_r: f32) -> (f32, f32, f32, f32) {
+        let (lower, upper) = low_gain_bounds(low_l, low_r, high_l, high_r, self.ceiling);
+        let mut desired = upper;
+        for &previous in &self.upper[..self.window] {
+            if previous < desired { desired = previous; }
+        }
+        let at = self.pos;
+        let (left, right) = (self.delay_low_l[at], self.delay_low_r[at]);
+        let (high_left, high_right) = (self.delay_high_l[at], self.delay_high_r[at]);
+        let (safe_low, safe_high) = (self.lower[at], self.upper[at]);
+        if !self.primed {
+            self.gain = desired.min(safe_high);
+            self.primed = true;
+        } else if desired < self.gain {
+            self.gain = (self.gain - 1.0 / self.window as f32).max(desired);
+        } else {
+            self.gain += (desired - self.gain) * self.release;
+            if self.gain > desired { self.gain = desired; }
+        }
+        if self.gain > safe_high { self.gain = safe_high; }
+        if safe_low <= safe_high && self.gain < safe_low { self.gain = safe_low; }
+        self.delay_low_l[at] = low_l;
+        self.delay_low_r[at] = low_r;
+        self.delay_high_l[at] = high_l;
+        self.delay_high_r[at] = high_r;
+        self.lower[at] = lower;
+        self.upper[at] = upper;
+        self.pos = (at + 1) % self.window;
+        (left * self.gain, right * self.gain, high_left, high_right)
+    }
+}
+
+/// Gain interval that keeps both channels of one aligned low/high pair inside the sample ceiling.
+/// Returns (lower, upper), clamped to the possible gain range [0,1]. If a channel's high band alone is over,
+/// low cannot cure it; such a pair imposes no bound and the final true-peak guard handles the residual.
+fn low_gain_bounds(low_l: f32, low_r: f32, high_l: f32, high_r: f32, ceiling: f32) -> (f32, f32) {
+    let (mut lower, mut upper) = (0.0f32, 1.0f32);
+    for (low, high) in [(low_l, high_l), (low_r, high_r)] {
+        if low.abs() <= 1e-9 { continue; }
+        let a = (-ceiling - high) / low;
+        let b = (ceiling - high) / low;
+        lower = lower.max(a.min(b));
+        upper = upper.min(a.max(b));
+    }
+    lower = lower.max(0.0);
+    upper = upper.clamp(0.0, 1.0);
+    if lower > upper { (0.0, upper) } else { (lower, upper) }
+}
+
+fn low_bass_makeup_db(station_db: f32, bass_db: f32) -> f32 {
+    let station_weight = ((station_db - LOW_BASS_MAKEUP_START_DB) / (LOW_BASS_MAKEUP_FULL_DB - LOW_BASS_MAKEUP_START_DB)).clamp(0.0, 1.0);
+    LOW_BASS_MAKEUP_DB_PER_DB * bass_db * station_weight
+}
+
+struct TruePeakLimiterCell(UnsafeCell<TruePeakLimiter>);
+unsafe impl Sync for TruePeakLimiterCell {}
+static NORMAL_SAFETY_LIMITER: TruePeakLimiterCell = TruePeakLimiterCell(UnsafeCell::new(TruePeakLimiter::safety()));
+static NORMAL_LOW_LIMITER: TruePeakLimiterCell = TruePeakLimiterCell(UnsafeCell::new(TruePeakLimiter::normal_low()));
+static NORMAL_HIGH_LIMITER: TruePeakLimiterCell = TruePeakLimiterCell(UnsafeCell::new(TruePeakLimiter::normal_high()));
+static PARTY_LIMITER: TruePeakLimiterCell = TruePeakLimiterCell(UnsafeCell::new(TruePeakLimiter::party()));
+struct BandSplitCell(UnsafeCell<BandSplit>);
+unsafe impl Sync for BandSplitCell {}
+static BAND_SPLIT: BandSplitCell = BandSplitCell(UnsafeCell::new(BandSplit::new()));
+struct LowBandCompressorCell(UnsafeCell<LowBandCompressor>);
+unsafe impl Sync for LowBandCompressorCell {}
+static LOW_BAND_COMPRESSOR: LowBandCompressorCell = LowBandCompressorCell(UnsafeCell::new(LowBandCompressor::new()));
+/// Party-only band dynamics and private crossover state. Never touched by ordinary/in-car playback.
+static PARTY_LOW_LIMITER: TruePeakLimiterCell = TruePeakLimiterCell(UnsafeCell::new(TruePeakLimiter::party_low()));
+static PARTY_HIGH_LIMITER: TruePeakLimiterCell = TruePeakLimiterCell(UnsafeCell::new(TruePeakLimiter::party_high()));
+struct PartyBandSplitCell(UnsafeCell<PartyBandSplit>);
+unsafe impl Sync for PartyBandSplitCell {}
+static PARTY_BAND_SPLIT: PartyBandSplitCell = PartyBandSplitCell(UnsafeCell::new(PartyBandSplit::new()));
+static NORMAL_BAND_SPLIT: PartyBandSplitCell = PartyBandSplitCell(UnsafeCell::new(PartyBandSplit::new()));
+struct LowBandPeakLimiterCell(UnsafeCell<LowBandPeakLimiter>);
+unsafe impl Sync for LowBandPeakLimiterCell {}
+static LOW_BAND_LIMITER: LowBandPeakLimiterCell = LowBandPeakLimiterCell(UnsafeCell::new(LowBandPeakLimiter::new()));
 
 /// Low shelf used for the bass boost: 120 Hz corner, Butterworth Q. Transposed direct form II keeps the state of
 /// one channel between mixer blocks (each block is only 256 frames and a song can last minutes).
@@ -391,20 +763,39 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         let step = crate::loud::RAMP_DB_PER_S * FRAMES as f32 / SR as f32;
         let next = if want > cur { (cur + step).min(want) } else { (cur - step).max(want) };
         NORM_DB.store(next.to_bits(), Ordering::Relaxed);
-        let g = f(&GAIN);
-        let g0 = g * 10f32.powf(cur / 20.0);
-        let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
-        // Car speakers and the player's earbuds / headphones share this station injector. The game's radio object
-        // names the vehicle the player is in; on foot (or anywhere without a player vehicle) the station is playing
-        // through the earbuds. The shelf is bypassed at 0 dB, so a zero setting leaves the samples bit-identical.
+        // The existing station output selector: inside the car versus the outside-car audio path. Party mode only
+        // multiplies the same gain stage used by Station volume on the outside path; it never boosts inside the car.
         let image = IMAGE.load(Ordering::Relaxed);
         let radio = if image == 0 { 0 } else { crate::game::radio_object(image) };
         let in_car = radio != 0 && unsafe { rq(radio + crate::game::O_PLAYER_VEH) } != 0;
+        let party_on = party_active(in_car, PARTY_MODE.load(Ordering::Relaxed));
+        let base_gain = f(&GAIN);
+        let g = station_gain(base_gain, party_on);
+        let g0 = g * 10f32.powf(cur / 20.0);
+        let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
+        // The existing bass selection follows that same in-car / outside-car route. At 0 dB it is a bit-exact bypass.
         let bass_setting = if in_car { &BASS_CAR_DB } else { &BASS_EARBUDS_DB };
         let bass_db = f(bass_setting);
         let eq = &mut *BASS_EQ.0.get();
         eq.set(bass_db);
         let bass_on = bass_db > 0.0;
+        let party_limiter = &mut *PARTY_LIMITER.0.get();
+        let party_low = &mut *PARTY_LOW_LIMITER.0.get();
+        let party_high = &mut *PARTY_HIGH_LIMITER.0.get();
+        let party_split = &mut *PARTY_BAND_SPLIT.0.get();
+        let normal_safety = &mut *NORMAL_SAFETY_LIMITER.0.get();
+        let normal_low = &mut *NORMAL_LOW_LIMITER.0.get();
+        let normal_high = &mut *NORMAL_HIGH_LIMITER.0.get();
+        let normal_split = &mut *NORMAL_BAND_SPLIT.0.get();
+        let normal_limiting = output_limit_active(base_gain, bass_on);
+        if party_on {
+            normal_split.reset(); normal_low.reset(); normal_high.reset(); normal_safety.reset();
+        } else if normal_limiting {
+            party_limiter.reset(); party_low.reset(); party_high.reset(); party_split.reset();
+        } else {
+            party_limiter.reset(); party_low.reset(); party_high.reset(); party_split.reset();
+            normal_split.reset(); normal_low.reset(); normal_high.reset(); normal_safety.reset();
+        }
         for k in 0..FRAMES {
             let gk = g0 + dg * k as f32;
             let at = ((r as usize + k) & (NFR - 1)) * 2;
@@ -413,7 +804,24 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
                 l = eq.channels[0].process(l);
                 rr = eq.channels[1].process(rr);
             }
-            if g > 1.0 || bass_on { (l, rr) = (soft_limit(l), soft_limit(rr)); } // station + bass boost headroom
+            if party_on {
+                // Party: normalize +50 dB back to the station/EQ reference, then manage bass and mid/high in
+                // separate filter banks. No low-band attenuation or high tilt: bass weight comes first.
+                let (low_l, low_r, high_l, high_r) = party_split.process(l / PARTY_BOOST, rr / PARTY_BOOST);
+                let (low_dense_l, low_dense_r) = party_low.process(low_l, low_r);
+                let (high_dense_l, high_dense_r) = party_high.process(high_l * PARTY_HIGH_MAKEUP, high_r * PARTY_HIGH_MAKEUP);
+                let (pl, pr) = party_limiter.process(low_dense_l * PARTY_LOW_MIX + high_dense_l,
+                                                    low_dense_r * PARTY_LOW_MIX + high_dense_r);
+                l = pl; rr = pr;
+            } else if normal_limiting {
+                // Ordinary: independent low/high dynamics at 160 Hz. Mids/highs cannot drive bass gain reduction;
+                // slow recovery preserves waveform and sustain; the final guard only catches residual peaks.
+                let (low_l, low_r, high_l, high_r) = normal_split.process(l, rr);
+                let (limited_low_l, limited_low_r) = normal_low.process(low_l, low_r);
+                let (limited_high_l, limited_high_r) = normal_high.process(high_l, high_r);
+                let (safe_l, safe_r) = normal_safety.process(limited_low_l + limited_high_l, limited_low_r + limited_high_r);
+                l = safe_l; rr = safe_r;
+            }
             blk[k] = l; blk[FRAMES + k] = rr; blk[2 * FRAMES + k] = (l + rr) * 0.5;
         }
         r = r.wrapping_add(FRAMES as u32);
@@ -421,6 +829,17 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
     } else {
         blk.fill(0.0);
         (&mut *BASS_EQ.0.get()).channels = [LowShelf::BYPASS; 2];
+        (&mut *PARTY_LIMITER.0.get()).reset();
+        (&mut *PARTY_LOW_LIMITER.0.get()).reset();
+        (&mut *PARTY_HIGH_LIMITER.0.get()).reset();
+        (&mut *PARTY_BAND_SPLIT.0.get()).reset();
+        (&mut *NORMAL_SAFETY_LIMITER.0.get()).reset();
+        (&mut *NORMAL_LOW_LIMITER.0.get()).reset();
+        (&mut *NORMAL_HIGH_LIMITER.0.get()).reset();
+        (&mut *NORMAL_BAND_SPLIT.0.get()).reset();
+        (&mut *BAND_SPLIT.0.get()).reset();
+        (&mut *LOW_BAND_COMPRESSOR.0.get()).reset();
+        (&mut *LOW_BAND_LIMITER.0.get()).reset();
         NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
     }
     R.store(r, Ordering::Relaxed);
@@ -597,6 +1016,20 @@ pub unsafe extern "system" fn vi_inject_bass_earbuds(p: *const u64) -> u32 {
     let db = (*p as f32 / 10.0).clamp(0.0, 12.0);
     BASS_EARBUDS_DB.store(db.to_bits(), Ordering::SeqCst);
     log(&format!("inject: headphones / earbuds bass +{db:.1} dB"));
+    0
+}
+
+fn party_active(in_car: bool, enabled: bool) -> bool { enabled && !in_car }
+fn station_gain(g: f32, party_on: bool) -> f32 { if party_on { g * PARTY_BOOST } else { g } }
+fn output_limit_active(g: f32, bass_on: bool) -> bool { g > 1.0 || bass_on }
+
+/// Party mode toggle: 0 = off, any other value = on. It adds an experimental +50 dB to the existing outside-car path.
+#[no_mangle]
+pub unsafe extern "system" fn vi_inject_party_mode(p: *const u64) -> u32 {
+    if p.is_null() { return 1; }
+    let on = *p != 0;
+    PARTY_MODE.store(on, Ordering::SeqCst);
+    log(&format!("inject: party mode {}", if on { "on (EXPERIMENTAL +50 dB outside-car boost, lookahead limited)" } else { "off" }));
     0
 }
 
@@ -875,16 +1308,779 @@ mod tests {
         assert_eq!(eq.channels[0].process(0.3), 0.3);
     }
 
+    fn measured_true_peak(samples: &[f32]) -> f32 {
+        let mut detector = super::TruePeakDetector::new();
+        let mut peak = 0.0f32;
+        for &x in samples { peak = peak.max(detector.push(x, x)); }
+        for _ in 0..super::TP_TAPS + 8 { peak = peak.max(detector.push(0.0, 0.0)); } // flush detector history
+        peak
+    }
+    fn party_safe_peak_bound() -> f32 { super::PARTY_TRUE_PEAK_CEILING + 0.02 } // 0.89 measured, below full scale
+    fn ordinary_safe_peak_bound() -> f32 { super::ORDINARY_TRUE_PEAK_CEILING + 0.02 } // 0.96 measured, below full scale
+
     #[test]
-    fn a_boosted_song_stays_under_full_scale() {
-        use super::soft_limit;
-        assert_eq!((soft_limit(0.5), soft_limit(-0.7)), (0.5, -0.7));
-        let mut last = 0.7;
-        for k in 71..400 {
-            let y = soft_limit(k as f32 / 100.0);
-            assert!(y >= last && y <= 1.0 && soft_limit(-(k as f32) / 100.0) == -y);
-            last = y;
+    fn crossover_is_linear_phase_complementary_and_band_limited() {
+        let c = super::lowpass_coefficients();
+        for i in 0..super::XOVER_TAPS { assert!((c[i] - c[super::XOVER_TAPS - 1 - i]).abs() < 1e-7); }
+        let sum: f32 = c.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        let mut split = super::BandSplit::new();
+        let input: Vec<f32> = (0..4096).map(|i| {
+            let t = i as f32 / super::SR as f32;
+            0.5 * (2.0 * std::f32::consts::PI * 70.0 * t).sin()
+                + 0.25 * (2.0 * std::f32::consts::PI * 5200.0 * t).sin()
+        }).collect();
+        let (mut low_hz100, mut high_hz100, mut low_hz5000, mut high_hz5000) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (i, &x) in input.iter().enumerate() {
+            let (low_l, _, high_l, _) = split.process(x, -x);
+            if i >= super::XOVER_TAPS {
+                let expected = input[i - super::XOVER_TAPS / 2];
+                assert!((low_l + high_l - expected).abs() < 2e-5, "split+high must reproduce delayed input at {i}");
+            }
         }
+        for hz in [100.0f32, 5000.0] {
+            let mut test_split = super::BandSplit::new();
+            for i in 0..4096 {
+                let x = (2.0 * std::f32::consts::PI * hz * i as f32 / super::SR as f32).sin();
+                let (low, _, high, _) = test_split.process(x, x);
+                if i >= 1024 {
+                    if hz < 200.0 { low_hz100 += (low as f64).powi(2); high_hz100 += (high as f64).powi(2); }
+                    else { low_hz5000 += (low as f64).powi(2); high_hz5000 += (high as f64).powi(2); }
+                }
+            }
+        }
+        assert!(low_hz100 > high_hz100 * 100.0, "100 Hz belongs to the low band");
+        assert!(high_hz5000 > low_hz5000 * 100.0, "5 kHz belongs to the unchanged high band");
+    }
+
+    #[test]
+    fn fast_low_band_limiter_delays_high_equally_and_recovers_quickly() {
+        let mut limiter = super::LowBandPeakLimiter::new();
+        let mut low_after_transient = 0.0f32;
+        let mut minimum_gain = 1.0f32;
+        let high_values: Vec<f32> = (0..48_000).map(|i| {
+            0.3f32 * (2.0 * std::f32::consts::PI * 3200.0 * i as f32 / super::SR as f32).sin()
+        }).collect();
+        for i in 0..48_000 {
+            let t = i as f32 / super::SR as f32;
+            let low = if i < 4_800 { 2.0 * (2.0 * std::f32::consts::PI * 70.0 * t).sin() } else { 0.0 };
+            let high = high_values[i];
+            let (limited, limited_r, delayed_high, delayed_high_r) = limiter.process(low, -low, high, high * 0.5);
+            minimum_gain = minimum_gain.min(limiter.gain);
+            let expected_high = if i >= super::LOW_LOOKAHEAD { high_values[i - super::LOW_LOOKAHEAD] } else { 0.0 };
+            assert!((delayed_high - expected_high).abs() < 1e-6, "high path has exactly the same 96-sample delay");
+            assert_eq!(delayed_high_r, delayed_high * 0.5);
+            // The signed bound is for the ACTUAL aligned pair emitted now, not the undelayed input pair.
+            assert!((limited + delayed_high).abs() <= super::LOW_MIX_CEILING + 0.00002);
+            assert!((limited_r + delayed_high_r).abs() <= super::LOW_MIX_CEILING + 0.00002);
+            if i > 4_900 { low_after_transient = low_after_transient.max(limited.abs()); }
+        }
+        assert!(low_after_transient < 1e-4, "low gain recovers after the transient");
+        assert!(limiter.gain > 0.99, "gain must not stay held down: {}", limiter.gain);
+        eprintln!("audio-test fast low band: min gain {minimum_gain:.4}, gain after transient {:.4}", limiter.gain);
+    }
+
+    #[test]
+    fn signed_headroom_bounds_allow_only_mathematically_safe_gains() {
+        let c = 0.92f32;
+        // Opposite signs may cancel: +1 low and -0.3 high allow full low gain; the old |high| rule allowed only 0.62.
+        let (lo, hi) = super::low_gain_bounds(1.0, 0.0, -0.3, 0.0, c);
+        assert!(lo <= 1.0 && hi >= 0.999, "opposite-sign cancellation must be credited, got [{lo}, {hi}]");
+        // Same sign: reducing gain must be sufficient. Verify both channels over a grid, including negative lows.
+        for &low_l in &[-1.5f32, -0.8, -0.1, 0.0, 0.1, 0.8, 1.5] {
+            for &low_r in &[-1.0f32, 0.0, 1.0] {
+                for &high_l in &[-0.8f32, -0.2, 0.0, 0.2, 0.8] {
+                    for &high_r in &[-0.5f32, 0.0, 0.5] {
+                        let (lo, hi) = super::low_gain_bounds(low_l, low_r, high_l, high_r, c);
+                        assert!((0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi) && lo <= hi);
+                        for g in [lo, hi, (lo + hi) * 0.5] {
+                            if low_l.abs() > 1e-9 || low_r.abs() > 1e-9 {
+                                // If either channel cannot fit at this gain, high alone is over: final guard owns that.
+                                let fits_l = low_l.abs() < 1e-9 || (g * low_l + high_l).abs() <= c + 1e-5 || high_l.abs() > c;
+                                let fits_r = low_r.abs() < 1e-9 || (g * low_r + high_r).abs() <= c + 1e-5 || high_r.abs() > c;
+                                assert!(fits_l && fits_r, "bounds [{lo},{hi}] g={g} channels ({low_l},{high_l}) ({low_r},{high_r})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slow_bass_compressor_has_musical_envelope_and_auto_makeup() {
+        let mut comp = super::LowBandCompressor::new();
+        let mut raw_min = 1.0f32;
+        let mut effective_at_min = 1.0f32;
+        let mut final_power = 0.0f64;
+        let mut input_power = 0.0f64;
+        for i in 0..48_000 {
+            let t = i as f32 / super::SR as f32;
+            let low = if i < 9_600 { 2.0 * (2.0 * std::f32::consts::PI * 70.0 * t).sin() } else { 0.0 };
+            let (out, _) = comp.process(low, -low, 1.0);
+            if i > 4 && i < 9_600 { final_power += (out as f64).powi(2); input_power += (low as f64).powi(2); }
+            if i > 200 && i < 9_600 && comp.gain < raw_min {
+                    raw_min = comp.gain;
+                    effective_at_min = comp.gain.powf(1.0 - super::LOW_COMP_AUTO_MAKEUP);
+            }
+        }
+        assert!(raw_min < 0.8, "slow compressor must reduce sustained drive: min raw gain {raw_min}");
+        assert!(effective_at_min > raw_min, "auto makeup must return part of its own reduction at the same sample");
+        assert!(final_power < input_power * 0.75, "sustain is managed, transient is not simply amplified forever");
+        assert!(comp.gain > 0.99, "slow gain recovers in silence: {}", comp.gain);
+        eprintln!("audio-test slow compressor: min raw gain {raw_min:.4}, effective gain {effective_at_min:.4}, recovered {:.4}", comp.gain);
+    }
+
+    #[test]
+    fn ordinary_bass_hits_are_handled_in_the_low_band_not_by_the_final_guard() {
+        let mut eq = super::BassEq::new();
+        eq.set(12.0);
+        let mut split = super::BandSplit::new();
+        let mut slow = super::LowBandCompressor::new();
+        let mut low = super::LowBandPeakLimiter::new();
+        let mut safety = super::TruePeakLimiter::safety();
+        let (mut min_slow_gain, mut min_low_gain, mut min_safety_gain) = (1.0f32, 1.0f32, 1.0f32);
+        let mut max_product_error = 0.0f32;
+        for i in 0..112_000 { // ends 280 ms after the last 250 ms hit, in a quiet gap
+            let t = i as f32 / super::SR as f32;
+            let hit = (t % 0.6) < 0.25; // two 250 ms bass hits and their decay/recovery over two seconds
+            let bass = if hit { 0.55 } else { 0.06 } * (2.0 * std::f32::consts::PI * 65.0 * t).sin();
+            let highs = 0.11 * (2.0 * std::f32::consts::PI * 2200.0 * t).sin()
+                + 0.05 * (2.0 * std::f32::consts::PI * 6100.0 * t + 0.4).sin();
+            let (mut left, mut right) = (bass + highs, -bass + highs * 0.7);
+            left = eq.channels[0].process(left);
+            right = eq.channels[1].process(right);
+            let (low_l, low_r, high_l, high_r) = split.process(left, right);
+            let (slow_l, slow_r) = slow.process(low_l, low_r, 1.0);
+            let (limited_l, limited_r, high_l, high_r) = low.process(slow_l, slow_r, high_l, high_r);
+            let bound_error = ((limited_l + high_l).abs() - super::LOW_MIX_CEILING).max(0.0)
+                .max((limited_r + high_r).abs() - super::LOW_MIX_CEILING);
+            max_product_error = max_product_error.max(bound_error);
+            let _ = safety.process(limited_l + high_l, limited_r + high_r);
+            if i > 1_024 { // ignore filter start-up and detector warm-up
+                min_slow_gain = min_slow_gain.min(slow.gain);
+                min_low_gain = min_low_gain.min(low.gain);
+                min_safety_gain = min_safety_gain.min(safety.gain);
+            }
+        }
+        assert!(min_slow_gain < 0.8, "slow bass level control should engage: minimum gain {min_slow_gain}");
+        assert!(min_low_gain < 0.95, "fast peak stage should also catch at least the largest transient: {min_low_gain}");
+        assert!(min_safety_gain > 0.95, "final broadband guard must not heavily duck for ordinary bass hits: minimum gain {min_safety_gain}");
+        assert!(max_product_error <= 0.00003, "aligned limited low + delayed high exceeded its sample bound by {max_product_error}");
+        assert!(slow.gain > 0.90, "slow gain should recover after hits: {}", slow.gain);
+        assert!(low.gain > 0.999, "low-band gain should recover after the hits: {}", low.gain);
+        assert!(safety.gain > 0.999, "final guard should remain untouched after recovery: {}", safety.gain);
+        eprintln!("audio-test ordinary bass hits: slow min {min_slow_gain:.4}, fast min {min_low_gain:.4}, final safety min {min_safety_gain:.4}, bound error {max_product_error:.6}");
+    }
+
+    fn deterministic_bass_mix() -> Vec<f32> {
+        let n = super::SR as usize * 8;
+        let mut x = vec![0.0f32; n];
+        let notes = [(0.25f32, 82.4f32), (0.75, 73.4), (1.25, 82.4), (1.75, 110.0), (2.75, 73.4), (3.25, 82.4),
+                     (3.75, 110.0), (4.25, 82.4), (4.75, 73.4), (5.25, 110.0), (5.75, 82.4), (6.75, 73.4), (7.25, 82.4)];
+        for (i, sample_slot) in x.iter_mut().enumerate() {
+            let t = i as f32 / super::SR as f32;
+            let mut sample = 0.15 * (2.0 * std::f32::consts::PI * 55.0 * t).sin()
+                + 0.075 * (2.0 * std::f32::consts::PI * 110.0 * t + 0.3).sin();
+            for &(start, hz) in &notes {
+                let u = t - start;
+                if (0.0..0.36).contains(&u) {
+                    let env = (1.0 - (-u / 0.008).exp()) * (-u / 0.16).exp();
+                    sample += 0.18 * env * (2.0 * std::f32::consts::PI * hz * u).sin();
+                }
+            }
+            let mut beat = 0;
+            while beat < 16 {
+                let u = t - beat as f32 * 0.5;
+                if (0.0..0.4).contains(&u) {
+                    let phase = 48.0 * u + (55.0 / 30.0) * (1.0 - (-30.0 * u).exp());
+                    sample += 0.58 * (-u * 10.0).exp() * (2.0 * std::f32::consts::PI * phase).sin();
+                }
+                beat += 1;
+            }
+            let shape = 0.7 + 0.3 * (2.0 * std::f32::consts::PI * 0.5 * t).sin().powi(2);
+            sample += shape * (0.035 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.03 * (2.0 * std::f32::consts::PI * 880.0 * t + 0.4).sin()
+                + 0.022 * (2.0 * std::f32::consts::PI * 1760.0 * t + 0.7).sin()
+                + 0.012 * (2.0 * std::f32::consts::PI * 4200.0 * t).sin());
+            *sample_slot = sample;
+        }
+        let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for v in &mut x { *v *= 0.89 / peak; }
+        x
+    }
+
+    fn median_db(mut values: Vec<f32>) -> f32 {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        values[values.len() / 2]
+    }
+
+    #[test]
+    fn production_bass_balance_measurements_across_station_and_bass_settings() {
+        let materials = party_materials();
+        let raw = &materials.iter().find(|(name, _)| *name == "bass-heavy").unwrap().1;
+        let cases = [(0u32, 12.0f32), (3, 12.0), (6, 12.0), (9, 12.0), (9, 0.0)];
+        let mut flat = None; let mut boosted = None;
+        for (station_db, bass_db) in cases {
+            let stats = measure_ordinary(raw, station_db as f32, bass_db);
+            print_loudness_row(&format!("ordinary st+{station_db} bass+{bass_db:.0}"), stats);
+            assert!(stats.true_peak <= ordinary_safe_peak_bound());
+            if station_db == 9 && bass_db == 12.0 { boosted = Some(stats); }
+            if station_db == 9 && bass_db == 0.0 { flat = Some(stats); }
+        }
+        let flat = flat.unwrap(); let boosted = boosted.unwrap();
+        assert!(boosted.sub_db > flat.sub_db + 1.0, "bass boost must raise sub-bass: {:.2} -> {:.2}", flat.sub_db, boosted.sub_db);
+        assert!(boosted.bass_db > flat.bass_db + 1.0, "bass boost must raise 60-150 Hz: {:.2} -> {:.2}", flat.bass_db, boosted.bass_db);
+        assert!(boosted.low_rms_db > flat.low_rms_db + 1.0, "bass boost must raise measured low-band energy: {:.2} -> {:.2}", flat.low_rms_db, boosted.low_rms_db);
+    }
+
+    #[test]
+    fn oversampled_detection_sees_peaks_between_stored_samples() {
+        // fs/4 sine at 45 degrees: every stored sample is +/-0.7071, but it peaks at 1.0 between samples.
+        let signal: Vec<f32> = (0..64).map(|i| ((i as f32 + 0.5) * std::f32::consts::FRAC_PI_2).sin()).collect();
+        let sample_peak = signal.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let detected = measured_true_peak(&signal);
+        assert!((sample_peak - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.001);
+        assert!(detected > 0.98 && detected <= 1.02, "oversampling found peak {detected} above sample peak {sample_peak}");
+    }
+
+    fn run_party_chain(raw: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        let mut split = super::PartyBandSplit::new();
+        let mut low = super::TruePeakLimiter::party_low();
+        let mut high = super::TruePeakLimiter::party_high();
+        let mut guard = super::TruePeakLimiter::party();
+        raw.iter().map(|&(l0, r0)| {
+            let l = super::station_gain(l0, true); let r = super::station_gain(r0, true);
+            let (low_l, low_r, high_l, high_r) = split.process(l / super::PARTY_BOOST, r / super::PARTY_BOOST);
+            let (ll, lr) = low.process(low_l, low_r);
+            let (hl, hr) = high.process(high_l * super::PARTY_HIGH_MAKEUP, high_r * super::PARTY_HIGH_MAKEUP);
+            guard.process(ll * super::PARTY_LOW_MIX + hl, lr * super::PARTY_LOW_MIX + hr)
+        }).collect()
+    }
+
+    #[test]
+    fn party_mode_is_outside_car_only_and_true_peak_limited() {
+        use std::sync::atomic::Ordering;
+        unsafe {
+            assert_eq!(super::vi_inject_party_mode(std::ptr::null()), 1);
+            let off = 0u64;
+            assert_eq!(super::vi_inject_party_mode(&off), 0);
+            assert!(!super::PARTY_MODE.load(Ordering::SeqCst));
+            let on = 1u64;
+            assert_eq!(super::vi_inject_party_mode(&on), 0);
+            assert!(super::PARTY_MODE.load(Ordering::SeqCst));
+            assert_eq!(super::vi_inject_party_mode(&on), 0, "repeating the setting is harmless");
+            assert_eq!(super::vi_inject_party_mode(&off), 0);
+            assert!(!super::PARTY_MODE.load(Ordering::SeqCst));
+        }
+        assert!(super::party_active(false, true), "the outside-car audio path gets Party mode");
+        assert!(!super::party_active(true, true), "inside-car audio is unchanged by Party mode");
+        assert!(!super::party_active(false, false), "Party mode off is bypassed");
+        assert_eq!(super::station_gain(1.0, false), 1.0);
+        assert!((20.0 * super::station_gain(1.0, true).log10() - 50.0).abs() < 0.001, "experimental +50 dB input drive");
+        assert!(!super::output_limit_active(1.0, false), "Normal + Off keeps its original bypass");
+        assert!(super::output_limit_active(1.001, false));
+        assert!(super::output_limit_active(1.0, true));
+
+        // Inter-sample stress: samples are only 0.64, but the constructed waveform peaks near 0.905. Party drive is huge.
+        let mut stress = Vec::new();
+        for i in 0..48_000 {
+            let x = 0.64f32 * (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4).sin();
+            stress.push((x, -x));
+        }
+        let out = run_party_chain(&stress);
+        for &(l, r) in &out { assert!(l.abs() <= super::PARTY_TRUE_PEAK_CEILING + 0.001 && r.abs() <= super::PARTY_TRUE_PEAK_CEILING + 0.001); }
+        let tp = measured_true_peak_stereo(&out);
+        eprintln!("audio-test party intersample: measured output true peak {tp:.4}, target ceiling {:.2}", super::PARTY_TRUE_PEAK_CEILING);
+        assert!(tp <= party_safe_peak_bound(), "Party output true peak {tp} exceeded safe bound");
+        // Party remains louder on dense material, but with restrained time constants rather than waveform-rate gain riding.
+        let freqs = [73.4f32, 110.0, 146.8, 220.0, 293.7, 440.0, 587.3, 880.0, 1318.5, 1760.0, 3520.0, 7040.0];
+        let mut dense = Vec::with_capacity(48_000);
+        for i in 0..48_000 {
+            let t = i as f32 / super::SR as f32;
+            let mut x = 0.0f32;
+            for (j, f) in freqs.iter().enumerate() { x += (2.0 * std::f32::consts::PI * (*f) * t + j as f32 * 1.3).sin(); }
+            dense.push(2.0 * x / freqs.len() as f32);
+        }
+        let peak = dense.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        for x in &mut dense { *x *= super::PARTY_TRUE_PEAK_CEILING / peak; }
+        let dense_antiphase: Vec<(f32, f32)> = dense.iter().map(|&x| (x, -x)).collect();
+        let output = run_party_chain(&dense_antiphase);
+        for &(l, r) in &output { assert!(l.abs() <= super::PARTY_TRUE_PEAK_CEILING + 0.001 && r.abs() <= super::PARTY_TRUE_PEAK_CEILING + 0.001); }
+        let input_power: f64 = dense.iter().map(|x| (*x as f64).powi(2)).sum();
+        let output_power: f64 = output.iter().map(|&(l, r)| ((l as f64).powi(2) + (r as f64).powi(2)) * 0.5).sum();
+        let gain_db = 10.0 * (output_power / input_power).log10();
+        assert!(gain_db > -2.0, "Party mode must not collapse the signal: got {gain_db:+.2} dB");
+        let out_tp = measured_true_peak_stereo(&output);
+        assert!(out_tp <= party_safe_peak_bound(), "dense Party output true peak {out_tp} exceeded safe bound");
+        eprintln!("audio-test party dense: loudness gain {gain_db:+.2} dB, measured output true peak {out_tp:.4}");
+    }
+
+    fn measured_true_peak_stereo(samples: &[(f32, f32)]) -> f32 {
+        let mut detector = super::TruePeakDetector::new();
+        let mut peak = 0.0f32;
+        for &(l, r) in samples { peak = peak.max(detector.push(l, r)); }
+        for _ in 0..super::TP_TAPS + 8 { peak = peak.max(detector.push(0.0, 0.0)); }
+        peak
+    }
+
+    fn normalized_stereo(mut samples: Vec<(f32, f32)>, ceiling: f32) -> Vec<(f32, f32)> {
+        let peak = samples.iter().fold(0.0f32, |m, &(l, r)| m.max(l.abs()).max(r.abs()));
+        for (l, r) in &mut samples { *l *= ceiling / peak; *r *= ceiling / peak; }
+        samples
+    }
+
+    fn party_materials() -> Vec<(&'static str, Vec<(f32, f32)>)> {
+        let n = super::SR as usize * 8;
+        let bass = deterministic_bass_mix();
+        let bass_stereo = bass.iter().map(|&v| (v, v)).collect();
+        let mut transients = Vec::with_capacity(n);
+        let mut dense = Vec::with_capacity(n);
+        let mut dynamic = Vec::with_capacity(n);
+        let mut quiet_spikes = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / super::SR as f32;
+            // Strong isolated clicks/kicks over a quiet tonal bed.
+            let mut tl = 0.018 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                + 0.012 * (2.0 * std::f32::consts::PI * 550.0 * t).sin();
+            let mut tr = 0.018 * (2.0 * std::f32::consts::PI * 220.0 * t + 0.4).sin()
+                + 0.012 * (2.0 * std::f32::consts::PI * 660.0 * t).sin();
+            let phase_hit = t % 0.5;
+            if phase_hit < 0.16 {
+                let env = (-phase_hit * 38.0).exp();
+                tl += env * (0.58 * (2.0 * std::f32::consts::PI * 72.0 * phase_hit).sin()
+                    + 0.22 * (2.0 * std::f32::consts::PI * 2400.0 * phase_hit).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 6200.0 * phase_hit + 0.6).sin());
+                tr += env * (0.56 * (2.0 * std::f32::consts::PI * 69.0 * phase_hit).sin()
+                    + 0.21 * (2.0 * std::f32::consts::PI * 2700.0 * phase_hit).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 5900.0 * phase_hit + 0.2).sin());
+            }
+            transients.push((tl, tr));
+            // Dense multisine: low crest, sustained bass, mids and highs.
+            let freqs = [55.0f32, 82.4, 110.0, 164.8, 220.0, 330.0, 440.0, 660.0, 880.0, 1760.0, 3520.0, 7040.0, 10560.0];
+            let mut dl = 0.0f32; let mut dr = 0.0f32;
+            for (j, f) in freqs.iter().enumerate() {
+                let phase = 2.0 * std::f32::consts::PI * (*f) * t + j as f32 * 1.37;
+                let amp = if *f <= 110.0 { 1.25 } else if *f <= 660.0 { 0.9 } else { 0.62 };
+                dl += amp * phase.sin();
+                dr += amp * (phase + 0.08 * (j as f32 + 1.0)).sin();
+            }
+            dense.push((dl, dr));
+            // Deliberately changing musical intensity: loud passages, a quiet bridge, then loud again.
+            let envelope = if t < 1.0 { 1.0 } else if t < 1.18 { 1.0 - 0.88 * ((t - 1.0) / 0.18) } else if t < 2.8 { 0.12 }
+                else if t < 2.98 { 0.12 + 0.76 * ((t - 2.8) / 0.18) } else if t < 4.0 { 0.88 } else if t < 4.18 { 0.88 - 0.80 * ((t - 4.0) / 0.18) }
+                else if t < 5.8 { 0.08 } else if t < 5.98 { 0.08 + 0.74 * ((t - 5.8) / 0.18) } else { 0.82 };
+            let mut vl = 0.0f32; let mut vr = 0.0f32;
+            for (j, f) in [65.0f32, 130.0, 196.0, 392.0, 784.0, 1568.0, 3136.0].iter().enumerate() {
+                let ph = 2.0 * std::f32::consts::PI * (*f) * t + j as f32 * 0.91;
+                vl += ph.sin(); vr += (ph + 0.17 * (j as f32 + 1.0)).sin();
+            }
+            dynamic.push((vl * envelope, vr * envelope));
+            // Quiet sustained music with loud, brief peaks once a second.
+            let mut ql = 0.04 * (2.0 * std::f32::consts::PI * 110.0 * t).sin()
+                + 0.024 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.012 * (2.0 * std::f32::consts::PI * 1760.0 * t).sin();
+            let mut qr = 0.04 * (2.0 * std::f32::consts::PI * 110.0 * t + 0.25).sin()
+                + 0.024 * (2.0 * std::f32::consts::PI * 466.0 * t).sin()
+                + 0.012 * (2.0 * std::f32::consts::PI * 1860.0 * t).sin();
+            let u = (t - 0.55) % 1.0;
+            if t >= 0.55 && u < 0.12 {
+                let env = (-u * 45.0).exp();
+                ql += env * (0.65 * (2.0 * std::f32::consts::PI * 250.0 * u).sin()
+                    + 0.28 * (2.0 * std::f32::consts::PI * 3000.0 * u).sin());
+                qr += env * (0.63 * (2.0 * std::f32::consts::PI * 255.0 * u).sin()
+                    + 0.27 * (2.0 * std::f32::consts::PI * 3400.0 * u).sin());
+            }
+            quiet_spikes.push((ql, qr));
+        }
+        vec![("bass-heavy", normalized_stereo(bass_stereo, 0.86)), ("transient-peaks", normalized_stereo(transients, 0.86)),
+             ("dense", normalized_stereo(dense, 0.86)), ("dynamic-variation", normalized_stereo(dynamic, 0.86)),
+             ("quiet-with-spikes", normalized_stereo(quiet_spikes, 0.86))]
+    }
+
+    #[derive(Clone, Copy)]
+    struct LoudnessStats {
+        lufs: f64, rms_db: f64, peak: f32, true_peak: f32, mean_reduction_db: f64, max_reduction_db: f64,
+        active_pct: f64, window_range_db: f64, crest_db: f64, sub_db: f64, bass_db: f64, upper_bass_db: f64,
+        low_rms_db: f64, low_crest_db: f64, low_window_range_db: f64, short_lufs_mean: f64, short_lufs_range: f64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct AnalysisBiquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z1: f64, z2: f64 }
+    impl AnalysisBiquad {
+        // RBJ constant-peak bandpass, second order. Used only for offline measurement, never for audio playback.
+        fn bandpass(center_hz: f64, bandwidth_hz: f64) -> Self {
+            let w0 = 2.0 * std::f64::consts::PI * center_hz / super::SR;
+            let alpha = w0.sin() / (2.0 * center_hz / bandwidth_hz);
+            let a0 = 1.0 + alpha;
+            Self { b0: alpha / a0, b1: 0.0, b2: -alpha / a0, a1: -2.0 * w0.cos() / a0,
+                   a2: (1.0 - alpha) / a0, z1: 0.0, z2: 0.0 }
+        }
+        #[inline]
+        fn run(&mut self, x: f64) -> f64 {
+            let y = self.b0 * x + self.z1;
+            self.z1 = self.b1 * x - self.a1 * y + self.z2;
+            self.z2 = self.b2 * x - self.a2 * y;
+            y
+        }
+    }
+
+    #[derive(Clone)]
+    struct EnergyMeter {
+        bands: [(AnalysisBiquad, AnalysisBiquad); 3],
+        band_power: [f64; 3],
+        total_power: f64,
+        frames: usize,
+    }
+    impl EnergyMeter {
+        fn new() -> Self {
+            Self { bands: [
+                (AnalysisBiquad::bandpass(34.641, 40.0), AnalysisBiquad::bandpass(34.641, 40.0)),
+                (AnalysisBiquad::bandpass(94.868, 90.0), AnalysisBiquad::bandpass(94.868, 90.0)),
+                (AnalysisBiquad::bandpass(204.939, 130.0), AnalysisBiquad::bandpass(204.939, 130.0)),
+            ], band_power: [0.0; 3], total_power: 0.0, frames: 0 }
+        }
+        fn push(&mut self, l: f32, r: f32) {
+            for (i, (fl, fr)) in self.bands.iter_mut().enumerate() {
+                let a = fl.run(l as f64); let b = fr.run(r as f64);
+                self.band_power[i] += a * a + b * b;
+            }
+            self.total_power += 0.5 * ((l as f64).powi(2) + (r as f64).powi(2));
+            self.frames += 1;
+        }
+        fn rms_db(&self) -> f64 { 10.0 * (self.total_power / self.frames as f64).log10() }
+        fn band_db(&self) -> [f64; 3] {
+            let n = 2.0 * self.frames as f64;
+            [10.0 * (self.band_power[0] / n).log10(), 10.0 * (self.band_power[1] / n).log10(), 10.0 * (self.band_power[2] / n).log10()]
+        }
+        fn print(&self, label: &str) {
+            let b = self.band_db();
+            let low_power: f64 = self.band_power.iter().sum::<f64>() / (2.0 * self.frames as f64);
+            let full = 10.0 * (self.total_power / self.frames as f64).log10();
+            eprintln!("audio-stage {label}: full {full:+.2} dBFS | sub {:.2} bass {:.2} upper {:.2} | lowRMS {:+.2} | low-full {:+.2} dB",
+                b[0], b[1], b[2], 10.0 * low_power.log10(), 10.0 * low_power.log10() - full);
+        }
+    }
+
+    fn loudness_stats(output: &[(f32, f32)], start: usize, reductions_db: &[f32]) -> LoudnessStats {
+        let used = &output[start..];
+        let mut meter = crate::loud::Meter::for_rate(super::SR as u32);
+        let interleaved: Vec<f32> = used.iter().flat_map(|&(l, r)| [l, r]).collect();
+        meter.push(&interleaved, 1.0);
+        let lufs = meter.integrated().expect("test material must exceed the absolute LUFS gate").0;
+        let power = used.iter().map(|&(l, r)| (l as f64).powi(2) + (r as f64).powi(2)).sum::<f64>() / (2.0 * used.len() as f64);
+        let rms = power.sqrt();
+        let peak = used.iter().fold(0.0f32, |m, &(l, r)| m.max(l.abs()).max(r.abs()));
+        let reductions = &reductions_db[start..];
+        let mean_reduction_db = reductions.iter().map(|&x| x as f64).sum::<f64>() / reductions.len() as f64;
+        let max_reduction_db = reductions.iter().fold(0.0f32, |m, &x| m.max(x)) as f64;
+        let active_pct = 100.0 * reductions.iter().filter(|&&x| x > 0.1).count() as f64 / reductions.len() as f64;
+        // Descriptive 400 ms RMS range, p90-p10. This is not a standardized EBU LRA implementation.
+        let win = (0.4 * super::SR) as usize; let hop = (0.1 * super::SR) as usize;
+        let mut levels = Vec::new();
+        for w in used.windows(win).step_by(hop) {
+            let p = w.iter().map(|&(l, r)| (l as f64).powi(2) + (r as f64).powi(2)).sum::<f64>() / (2.0 * win as f64);
+            if p > 1e-12 { levels.push(10.0 * p.log10()); }
+        }
+        levels.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let percentile = |p: f64| levels[((levels.len() - 1) as f64 * p).round() as usize];
+        // Dedicated bass analysis: three fixed RBJ bandpasses, identical for every playback chain.
+        let mut bands = [
+            (AnalysisBiquad::bandpass(34.641, 40.0), AnalysisBiquad::bandpass(34.641, 40.0)),
+            (AnalysisBiquad::bandpass(94.868, 90.0), AnalysisBiquad::bandpass(94.868, 90.0)),
+            (AnalysisBiquad::bandpass(204.939, 130.0), AnalysisBiquad::bandpass(204.939, 130.0)),
+        ];
+        let mut band_power = [0.0f64; 3];
+        let mut low_power_samples = Vec::with_capacity(used.len());
+        let (mut low_power, mut low_peak) = (0.0f64, 0.0f32);
+        for &(l, r) in used {
+            let (mut ll, mut rr) = (0.0f64, 0.0f64);
+            for (i, (fl, fr)) in bands.iter_mut().enumerate() {
+                let ol = fl.run(l as f64); let or = fr.run(r as f64);
+                band_power[i] += ol * ol + or * or; ll += ol; rr += or;
+            }
+            let p = 0.5 * (ll * ll + rr * rr);
+            low_power += p; low_power_samples.push(p);
+            low_peak = low_peak.max(ll.abs() as f32).max(rr.abs() as f32);
+        }
+        let band_db = |p: f64| 10.0 * (p / (2.0 * used.len() as f64)).log10();
+        let low_energy_power = band_power.iter().sum::<f64>() / (2.0 * used.len() as f64);
+        let low_rms = low_energy_power.sqrt();
+        let low_crest_db = 20.0 * (low_peak as f64 / low_rms).log10();
+        let mut low_levels = Vec::new();
+        for w in low_power_samples.windows(win).step_by(hop) { low_levels.push(10.0 * (w.iter().sum::<f64>() / win as f64).log10()); }
+        low_levels.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let low_percentile = |p: f64| low_levels[((low_levels.len() - 1) as f64 * p).round() as usize];
+        // 3-second loudness windows (one-second hop), gated by the same BS.1770 meter as integrated loudness.
+        let mut short_lufs = Vec::new();
+        for chunk in used.windows((3.0 * super::SR) as usize).step_by(super::SR as usize) {
+            let flat: Vec<f32> = chunk.iter().flat_map(|&(l, r)| [l, r]).collect();
+            let mut m = crate::loud::Meter::for_rate(super::SR as u32); m.push(&flat, 1.0);
+            if let Some((l, _)) = m.integrated() { short_lufs.push(l); }
+        }
+        let short_mean = short_lufs.iter().sum::<f64>() / short_lufs.len().max(1) as f64;
+        let short_range = short_lufs.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+            - short_lufs.iter().cloned().fold(f64::INFINITY, f64::min);
+        LoudnessStats { lufs, rms_db: 20.0 * rms.log10(), peak, true_peak: measured_true_peak_stereo(used),
+            mean_reduction_db, max_reduction_db, active_pct, window_range_db: percentile(0.9) - percentile(0.1),
+            crest_db: -(20.0 * rms.log10()) + 20.0 * (peak.max(1e-9) as f64).log10(),
+            sub_db: band_db(band_power[0]), bass_db: band_db(band_power[1]), upper_bass_db: band_db(band_power[2]),
+            low_rms_db: 20.0 * low_rms.log10(),
+            low_crest_db, low_window_range_db: low_percentile(0.9) - low_percentile(0.1), short_lufs_mean: short_mean, short_lufs_range: short_range }
+    }
+
+    fn print_loudness_row(label: &str, stats: LoudnessStats) {
+        eprintln!("audio-test party-loudness {label}: LUFS {:.2}, RMS {:.2} dBFS, peak {:.3}, TP {:.3}, reduction mean {:.2}/max {:.2} dB active {:.1}%, 400ms RMS range {:.2} dB, peak-to-RMS {:.2} dB",
+            stats.lufs, stats.rms_db, stats.peak, stats.true_peak, stats.mean_reduction_db, stats.max_reduction_db, stats.active_pct,
+            stats.window_range_db, stats.crest_db);
+        eprintln!("audio-test party-bass {label}: sub20-60 {:.2}, bass60-150 {:.2}, upper150-280 {:.2}, low-band RMS {:.2} dBFS, low crest {:.2} dB, low 400ms range {:.2} dB; 3s LUFS windows mean {:.2}, range {:.2} LU",
+            stats.sub_db, stats.bass_db, stats.upper_bass_db, stats.low_rms_db, stats.low_crest_db, stats.low_window_range_db,
+            stats.short_lufs_mean, stats.short_lufs_range);
+    }
+
+    fn measure_ordinary(raw: &[(f32, f32)], station_db: f32, bass_db: f32) -> LoudnessStats {
+        let gain = 10f32.powf(station_db / 20.0);
+        let mut eq = super::BassEq::new(); eq.set(bass_db);
+        let mut split = super::PartyBandSplit::new();
+        let mut low = super::TruePeakLimiter::normal_low();
+        let mut high = super::TruePeakLimiter::normal_high();
+        let mut safety = super::TruePeakLimiter::safety();
+        let mut out = Vec::with_capacity(raw.len()); let mut reductions = Vec::with_capacity(raw.len());
+        for &(l0, r0) in raw {
+            let l = eq.channels[0].process(l0 * gain); let r = eq.channels[1].process(r0 * gain);
+            let (low_l, low_r, high_l, high_r) = split.process(l, r);
+            let (ll, lr) = low.process(low_l, low_r);
+            let (hl, hr) = high.process(high_l, high_r);
+            let (out_l, out_r) = safety.process(ll + hl, lr + hr);
+            out.push((out_l, out_r));
+            reductions.push(-20.0 * safety.gain.max(1e-9).log10());
+        }
+        loudness_stats(&out, (0.5 * super::SR) as usize, &reductions)
+    }
+
+    fn measure_party_existing(raw: &[(f32, f32)], station_db: f32, bass_db: f32) -> LoudnessStats {
+        let base_gain = 10f32.powf(station_db / 20.0);
+        let gain = super::station_gain(base_gain, true);
+        let mut eq = super::BassEq::new(); eq.set(bass_db);
+        // The investigation baseline is the installed old Party tuning, kept here for direct comparison.
+        let mut limiter = super::TruePeakLimiter::tuned(super::PARTY_LOOKAHEAD, 0.0008, 0.87);
+        let mut out = Vec::with_capacity(raw.len()); let mut reductions = Vec::with_capacity(raw.len());
+        for &(l0, r0) in raw {
+            let mut l = l0 * gain; let mut r = r0 * gain;
+            if bass_db > 0.0 { l = eq.channels[0].process(l); r = eq.channels[1].process(r); }
+            let (out_l, out_r) = limiter.process(l, r);
+            out.push((out_l, out_r)); reductions.push(-20.0 * limiter.gain.max(1e-9).log10());
+        }
+        loudness_stats(&out, (0.5 * super::SR) as usize, &reductions)
+    }
+
+    #[derive(Clone, Copy)]
+    struct PartyDynamics { low_mean_db: f64, low_max_db: f64, high_mean_db: f64, high_max_db: f64, guard_mean_db: f64, guard_max_db: f64 }
+
+    fn measure_party_current(raw: &[(f32, f32)], station_db: f32, bass_db: f32) -> (LoudnessStats, PartyDynamics) {
+        let base_gain = 10f32.powf(station_db / 20.0);
+        let gain = super::station_gain(base_gain, true);
+        let mut eq = super::BassEq::new(); eq.set(bass_db);
+        let mut split = super::PartyBandSplit::new();
+        let mut low_limiter = super::TruePeakLimiter::party_low();
+        let mut high_limiter = super::TruePeakLimiter::party_high();
+        let mut guard = super::TruePeakLimiter::party();
+        let mut out = Vec::with_capacity(raw.len());
+        let (mut guard_reductions, mut low_reductions, mut high_reductions) =
+            (Vec::with_capacity(raw.len()), Vec::with_capacity(raw.len()), Vec::with_capacity(raw.len()));
+        for &(l0, r0) in raw {
+            let mut l = l0 * gain; let mut r = r0 * gain;
+            if bass_db > 0.0 { l = eq.channels[0].process(l); r = eq.channels[1].process(r); }
+            let (low_l, low_r, high_l, high_r) = split.process(l / super::PARTY_BOOST, r / super::PARTY_BOOST);
+            let (ll, lr) = low_limiter.process(low_l, low_r);
+            let (hl, hr) = high_limiter.process(high_l * super::PARTY_HIGH_MAKEUP, high_r * super::PARTY_HIGH_MAKEUP);
+            let (out_l, out_r) = guard.process(ll * super::PARTY_LOW_MIX + hl, lr * super::PARTY_LOW_MIX + hr);
+            out.push((out_l, out_r));
+            low_reductions.push(-20.0 * low_limiter.gain.max(1e-9).log10());
+            high_reductions.push(-20.0 * high_limiter.gain.max(1e-9).log10());
+            guard_reductions.push(-20.0 * guard.gain.max(1e-9).log10());
+        }
+        let start = (0.5 * super::SR) as usize;
+        let mean_max = |v: &[f32]| { let v = &v[start..]; (v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64,
+            v.iter().fold(0.0f32, |m, &x| m.max(x)) as f64) };
+        let (low_mean_db, low_max_db) = mean_max(&low_reductions);
+        let (high_mean_db, high_max_db) = mean_max(&high_reductions);
+        let (guard_mean_db, guard_max_db) = mean_max(&guard_reductions);
+        (loudness_stats(&out, start, &guard_reductions), PartyDynamics { low_mean_db, low_max_db, high_mean_db, high_max_db, guard_mean_db, guard_max_db })
+    }
+
+    #[test]
+    fn party_loudness_investigation_on_diverse_materials() {
+        for (name, raw) in party_materials() {
+            let input_power = raw.iter().map(|&(l, r)| (l as f64).powi(2) + (r as f64).powi(2)).sum::<f64>() / (2.0 * raw.len() as f64);
+            eprintln!("audio-test party-loudness {name} input: RMS {:.2} dBFS, sample peak {:.3}", 10.0 * input_power.log10(),
+                raw.iter().fold(0.0f32, |m, &(l, r)| m.max(l.abs()).max(r.abs())));
+            let ordinary = measure_ordinary(&raw, 9.0, 12.0);
+            print_loudness_row(&format!("{name} ordinary-st9-bass12"), ordinary);
+            let old = measure_party_existing(&raw, 9.0, 12.0);
+            print_loudness_row(&format!("{name} party-old-st9-bass12"), old);
+            let (current, dynamics) = measure_party_current(&raw, 9.0, 12.0);
+            print_loudness_row(&format!("{name} party-new-st9-bass12"), current);
+            eprintln!("audio-test party-loudness {name} dynamics: low mean {:.2}, max {:.2} dB; high mean {:.2}, max {:.2} dB; final guard mean {:.2}, max {:.2} dB",
+                dynamics.low_mean_db, dynamics.low_max_db, dynamics.high_mean_db, dynamics.high_max_db, dynamics.guard_mean_db, dynamics.guard_max_db);
+            eprintln!("audio-test party-loudness {name} new over old: LUFS {:+.2} LU, RMS {:+.2} dB; over ordinary: LUFS {:+.2} LU, RMS {:+.2} dB",
+                current.lufs - old.lufs, current.rms_db - old.rms_db, current.lufs - ordinary.lufs, current.rms_db - ordinary.rms_db);
+            assert!(current.true_peak <= old.true_peak.max(super::PARTY_TRUE_PEAK_CEILING + 0.02), "Party output true peak {} exceeded tested bound", current.true_peak);
+        }
+    }
+
+    fn stage_gain_stats(values: &[f64]) -> (f64, f64) {
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let max = values.iter().cloned().fold(0.0f64, f64::max);
+        (mean, max)
+    }
+
+    fn trace_normal_bass_stages(raw: &[(f32, f32)], station_db: f32, bass_db: f32, label: &str) {
+        let gain = 10f32.powf(station_db / 20.0);
+        let mut eq = super::BassEq::new(); eq.set(bass_db);
+        let mut split = super::PartyBandSplit::new();
+        let mut low = super::TruePeakLimiter::normal_low(); let mut high = super::TruePeakLimiter::normal_high();
+        let mut safety = super::TruePeakLimiter::safety();
+        let mut m_input = EnergyMeter::new(); let mut m_station = EnergyMeter::new(); let mut m_eq = EnergyMeter::new();
+        let mut m_low = EnergyMeter::new(); let mut m_high = EnergyMeter::new(); let mut m_limited_low = EnergyMeter::new();
+        let mut m_limited_high = EnergyMeter::new(); let mut m_sum = EnergyMeter::new(); let mut m_safety = EnergyMeter::new();
+        let (mut low_red, mut high_red, mut safety_red) = (Vec::new(), Vec::new(), Vec::new());
+        let warm = (0.5 * super::SR) as usize;
+        for (i, &(l0, r0)) in raw.iter().enumerate() {
+            let mut l = l0 * gain; let mut r = r0 * gain;
+            if i >= warm { m_input.push(l0, r0); m_station.push(l, r); }
+            if bass_db > 0.0 { l = eq.channels[0].process(l); r = eq.channels[1].process(r); }
+            if i >= warm { m_eq.push(l, r); }
+            let (low_l, low_r, high_l, high_r) = split.process(l, r);
+            if i >= warm { m_low.push(low_l, low_r); m_high.push(high_l, high_r); }
+            let (ll, lr) = low.process(low_l, low_r);
+            let (hl, hr) = high.process(high_l, high_r);
+            if i >= warm { m_limited_low.push(ll, lr); m_limited_high.push(hl, hr); m_sum.push(ll + hl, lr + hr); }
+            let (ol, or) = safety.process(ll + hl, lr + hr);
+            if i >= warm { m_safety.push(ol, or); }
+            if i >= warm {
+                low_red.push(-20.0 * low.gain.max(1e-9).log10() as f64);
+                high_red.push(-20.0 * high.gain.max(1e-9).log10() as f64);
+                safety_red.push(-20.0 * safety.gain.max(1e-9).log10() as f64);
+            }
+        }
+        eprintln!("audio-stage === normal in-car: {label}, station +{station_db} dB, bass +{bass_db} dB ===");
+        m_input.print("normal input"); m_station.print("after station gain"); m_eq.print("after bass EQ");
+        m_low.print("split low band"); m_high.print("split high band"); m_limited_low.print("after low limiter");
+        m_limited_high.print("after high limiter"); m_sum.print("after aligned band sum"); m_safety.print("after final safety");
+        let (a, b) = stage_gain_stats(&low_red); eprintln!("audio-stage normal low reduction mean {a:.2} max {b:.2} dB");
+        let (a, b) = stage_gain_stats(&high_red); eprintln!("audio-stage normal high reduction mean {a:.2} max {b:.2} dB");
+        let (a, b) = stage_gain_stats(&safety_red); eprintln!("audio-stage normal final safety reduction mean {a:.2} max {b:.2} dB");
+    }
+
+    fn trace_party_bass_stages(raw: &[(f32, f32)], station_db: f32, bass_db: f32, label: &str) {
+        let base_gain = 10f32.powf(station_db / 20.0);
+        let gain = super::station_gain(base_gain, true);
+        let mut eq = super::BassEq::new(); eq.set(bass_db);
+        let mut split = super::PartyBandSplit::new();
+        let mut low = super::TruePeakLimiter::party_low(); let mut high = super::TruePeakLimiter::party_high();
+        let mut guard = super::TruePeakLimiter::party();
+        let names = ["party input", "after station gain incl +50 dB", "after bass EQ", "after normalization to station reference",
+            "built-in split check: low+high normalized", "split low band normalized", "split high band normalized", "high band after 16x makeup",
+            "after low limiter before -8 dB mix", "after high limiter", "after low -8 dB mix plus high limiter", "after final Party guard"];
+        let mut meters: Vec<EnergyMeter> = (0..names.len()).map(|_| EnergyMeter::new()).collect();
+        let (mut low_red, mut high_red, mut guard_red) = (Vec::new(), Vec::new(), Vec::new());
+        let warm = (0.5 * super::SR) as usize;
+        for (i, &(l0, r0)) in raw.iter().enumerate() {
+            let mut l = l0 * gain; let mut r = r0 * gain;
+            let mut push = |idx: usize, a: f32, b: f32| { if i >= warm { meters[idx].push(a, b); } };
+            push(0, l0, r0); push(1, l, r);
+            if bass_db > 0.0 { l = eq.channels[0].process(l); r = eq.channels[1].process(r); }
+            push(2, l, r);
+            let (nl, nr) = (l / super::PARTY_BOOST, r / super::PARTY_BOOST); push(3, nl, nr);
+            let (low_l, low_r, high_l, high_r) = split.process(nl, nr);
+            push(4, low_l + high_l, low_r + high_r); push(5, low_l, low_r); push(6, high_l, high_r);
+            let hg = super::PARTY_HIGH_MAKEUP;
+            push(7, high_l * hg, high_r * hg);
+            let (ll, lr) = low.process(low_l, low_r); push(8, ll, lr);
+            let (hl, hr) = high.process(high_l * hg, high_r * hg); push(9, hl, hr);
+            let (sl, sr) = (ll * super::PARTY_LOW_MIX + hl, lr * super::PARTY_LOW_MIX + hr); push(10, sl, sr);
+            let (ol, or) = guard.process(sl, sr); push(11, ol, or);
+            if i >= warm {
+                low_red.push(-20.0 * low.gain.max(1e-9).log10() as f64);
+                high_red.push(-20.0 * high.gain.max(1e-9).log10() as f64);
+                guard_red.push(-20.0 * guard.gain.max(1e-9).log10() as f64);
+            }
+        }
+        eprintln!("audio-stage === Party outside-car: {label}, station +{station_db} dB, bass +{bass_db} dB; low mix {}x ({:+.2} dB), high makeup {}x ({:+.2} dB) ===",
+            super::PARTY_LOW_MIX, 20.0 * super::PARTY_LOW_MIX.log10(), super::PARTY_HIGH_MAKEUP, 20.0 * super::PARTY_HIGH_MAKEUP.log10());
+        for (m, name) in meters.iter().zip(names) { m.print(name); }
+        let (a, b) = stage_gain_stats(&low_red); eprintln!("audio-stage party low reduction mean {a:.2} max {b:.2} dB");
+        let (a, b) = stage_gain_stats(&high_red); eprintln!("audio-stage party high reduction mean {a:.2} max {b:.2} dB");
+        let (a, b) = stage_gain_stats(&guard_red); eprintln!("audio-stage party final guard reduction mean {a:.2} max {b:.2} dB");
+    }
+
+    #[test]
+    fn bass_stage_trace_synthetic() {
+        let materials = party_materials();
+        let raw = &materials.iter().find(|(name, _)| *name == "bass-heavy").unwrap().1;
+        trace_normal_bass_stages(raw, 9.0, 12.0, "synthetic bass-heavy");
+        trace_party_bass_stages(raw, 9.0, 12.0, "synthetic bass-heavy");
+    }
+
+    #[cfg(test)]
+    fn read_party_pcm16_wav(path: &std::path::Path) -> Vec<(f32, f32)> {
+        let bytes = std::fs::read(path).expect("read PCM WAV");
+        assert_eq!(&bytes[0..4], b"RIFF"); assert_eq!(&bytes[8..12], b"WAVE");
+        let (mut channels, mut rate, mut bits, mut data) = (0u16, 0u32, 0u16, None);
+        let mut at = 12usize;
+        while at + 8 <= bytes.len() {
+            let id = &bytes[at..at + 4]; let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            let body = &bytes[at + 8..bytes.len().min(at + 8 + size)];
+            if id == b"fmt " { channels = u16::from_le_bytes(body[2..4].try_into().unwrap()); rate = u32::from_le_bytes(body[4..8].try_into().unwrap()); bits = u16::from_le_bytes(body[14..16].try_into().unwrap()); }
+            if id == b"data" { data = Some(body); }
+            at += 8 + size + (size & 1);
+        }
+        assert_eq!((channels, rate, bits), (2, super::SR as u32, 16), "measurement reader expects stereo 48 kHz PCM16");
+        let data = data.expect("WAV data chunk");
+        data.as_chunks::<4>().0.iter().map(|b| (i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0, i16::from_le_bytes([b[2], b[3]]) as f32 / 32768.0)).collect()
+    }
+
+    #[test]
+    #[ignore = "set DSH_PARTY_WAV to a local stereo 48 kHz PCM16 WAV for real-recording measurements"]
+    fn party_real_recording_measurement() {
+        let path = std::env::var("DSH_PARTY_WAV").expect("DSH_PARTY_WAV path");
+        let start_s: usize = std::env::var("DSH_PARTY_WAV_START_S").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        let seconds: usize = std::env::var("DSH_PARTY_WAV_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+        let all = read_party_pcm16_wav(std::path::Path::new(&path));
+        let first = (start_s * super::SR as usize).min(all.len());
+        let raw = &all[first..(first + seconds * super::SR as usize).min(all.len())];
+        let input_power = raw.iter().map(|&(l, r)| (l as f64).powi(2) + (r as f64).powi(2)).sum::<f64>() / (2.0 * raw.len() as f64);
+        eprintln!("audio-test real-recording {}..{}s: input RMS {:.2} dBFS, sample peak {:.3}", start_s, start_s + raw.len() / super::SR as usize,
+            10.0 * input_power.log10(), raw.iter().fold(0.0f32, |m, &(l, r)| m.max(l.abs()).max(r.abs())));
+        let station_db: f32 = std::env::var("DSH_PARTY_STATION_DB").ok().and_then(|s| s.parse().ok()).unwrap_or(9.0);
+        let bass_db: f32 = std::env::var("DSH_PARTY_BASS_DB").ok().and_then(|s| s.parse().ok()).unwrap_or(12.0);
+        eprintln!("audio-test real-recording configured station +{station_db} dB bass +{bass_db} dB");
+        let ordinary = measure_ordinary(raw, station_db, bass_db); print_loudness_row("real ordinary", ordinary);
+        let old = measure_party_existing(raw, station_db, bass_db); print_loudness_row("real party-old", old);
+        let (current, dynamics) = measure_party_current(raw, station_db, bass_db); print_loudness_row("real party-new", current);
+        eprintln!("audio-test real-recording dynamics low mean/max {:.2}/{:.2}, high mean/max {:.2}/{:.2}, guard mean/max {:.2}/{:.2} dB",
+            dynamics.low_mean_db, dynamics.low_max_db, dynamics.high_mean_db, dynamics.high_max_db, dynamics.guard_mean_db, dynamics.guard_max_db);
+        eprintln!("audio-test real-recording new over old LUFS {:+.2}, RMS {:+.2}; over ordinary LUFS {:+.2}, RMS {:+.2}",
+            current.lufs - old.lufs, current.rms_db - old.rms_db, current.lufs - ordinary.lufs, current.rms_db - ordinary.rms_db);
+        trace_normal_bass_stages(raw, station_db, bass_db, "real recording");
+        trace_party_bass_stages(raw, station_db, bass_db, "real recording");
+    }
+
+    #[test]
+    fn ordinary_safety_guard_is_gentle_and_true_peak_bounded() {
+        let mut safety = super::TruePeakLimiter::safety();
+        let mut output = Vec::new();
+        for i in 0..48_000 {
+            let x = 0.94 * ((i as f32 + 0.5) * std::f32::consts::FRAC_PI_2).sin();
+            let (l, r) = safety.process(x, -x);
+            assert!(l.abs() <= super::ORDINARY_TRUE_PEAK_CEILING + 0.001 && r.abs() <= super::ORDINARY_TRUE_PEAK_CEILING + 0.001);
+            output.push(l);
+        }
+        let tp = measured_true_peak(&output[super::SAFETY_LOOKAHEAD..]);
+        assert!(tp <= ordinary_safe_peak_bound(), "safety output true peak {tp} exceeded safe bound");
+        assert!(safety.gain > 0.5, "the final guard should not sit at heavy gain reduction on an ordinary signal");
+        eprintln!("audio-test ordinary safety: measured output true peak {tp:.4}, gain {:.4}", safety.gain);
     }
 
     #[test]

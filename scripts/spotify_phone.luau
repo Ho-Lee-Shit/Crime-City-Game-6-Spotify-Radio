@@ -25,6 +25,7 @@ local NATIVE_PAGE_APP = 0x5E18DE2B -- Météo
 
 -- Colours are built once: nothing is allocated per frame.
 local GREEN = { 0.12, 0.84, 0.38, 1 }
+local RED = { 1, 0.28, 0.28, 1 }
 local WHITE = { 1, 1, 1, 1 }
 local BLACK = { 0, 0, 0, 1 }
 local GREY = { 0.70, 0.70, 0.70, 1 }
@@ -144,6 +145,8 @@ end
 -- Bass boost (settings), in dB from 0 (bypass) to +12, in 2 dB steps. Saved independently for the two outputs:
 -- car speakers and headphones / earbuds. The DSP itself lives in vi_radio's station injector.
 local bass_car, bass_earbuds = 0, 0
+-- Party mode: car-speaker audio heard while outside the vehicle, with oversampled true-peak limiting.
+local party_mode = false
 do
     local ok, v = pcall(function()
         return vise.storage.get("bass_car")
@@ -157,11 +160,16 @@ do
     if ok and type(v) == "number" and v >= 0 and v <= 12 and v % 2 == 0 then
         bass_earbuds = v
     end
+    ok, v = pcall(function()
+        return vise.storage.get("party_mode")
+    end)
+    party_mode = ok and v == true
 end
 
 local function send_sound_settings()
     cmd("boost", { db = boost })
     cmd("bass", { car = bass_car, earbuds = bass_earbuds })
+    cmd("party", { on = party_mode })
 end
 
 -- The .asi writes its messages in French: the known ones are put into English here.
@@ -847,6 +855,24 @@ local SETTINGS: { any } = {
     },
     {
         label = function(): string
+            return L("Mode fête (fort hors voiture)", "Party mode (loud outside car)")
+        end,
+        note = function(): string
+            return L("expérimental, peut ne pas fonctionner comme prévu", "experimental, may not work as intended")
+        end,
+        value = function(): string
+            return if party_mode then L("Oui", "On") else L("Non", "Off")
+        end,
+        change = function(_dir: number)
+            party_mode = not party_mode
+            cmd("party", { on = party_mode })
+            pcall(function()
+                vise.storage.set("party_mode", party_mode)
+            end)
+        end,
+    },
+    {
+        label = function(): string
             return L("Compte Spotify", "Spotify account")
         end,
         value = function(): string
@@ -880,6 +906,9 @@ local function draw_settings(X: number, Y: number, W: number, H: number)
         text(right - 22, y + rh * 0.24, v, GREEN, F.row, 2)
         local vw = measure(v, F.row)
         tri(right - 34 - vw - 10, y + rh * 0.32, 10, rh * 0.3, if i == set_sel then GREEN else GREY, true)
+        if it.note ~= nil then
+            text(X + pad, y + rh * 0.58, fit(it.note(), F.small, W - 2 * pad), RED, F.small)
+        end
     end
     local xb = L("Xbox : A changer  B retour", "Xbox: A change  B back")
     local pc = L("PC : Entrée ou flèches changer", "PC: Enter or arrows change")

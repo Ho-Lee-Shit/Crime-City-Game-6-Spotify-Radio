@@ -161,11 +161,13 @@ EV[APP .. ":state"](PLAYING)
 for _ = 1, 3 do press({ "LEFT" }) end -- previous, shuffle, round to the gear
 press({ "ENTER" })
 f = frame()
-has(f, "Paramètres"); has(f, "Français"); has(f, "Bloquer les touches du jeu")
+    has(f, "Paramètres"); has(f, "Français"); has(f, "Bloquer les touches du jeu"); has(f, "Mode fête (fort hors voiture)")
+    has(f, "expérimental, peut ne pas fonctionner comme prévu")
 has(f, "Xbox : A changer"); has(f, "PC : Entrée ou flèches changer")
 assert(KEYS == 1, "Back kept on the settings page: " .. KEYS)
 press({ "ENTER" })
-f = frame(); has(f, "Settings"); has(f, "English"); has(f, "Xbox: A change"); has(f, "PC: Enter or arrows change")
+    f = frame(); has(f, "Settings"); has(f, "English"); has(f, "Xbox: A change"); has(f, "PC: Enter or arrows change")
+    has(f, "experimental, may not work as intended")
 assert(STORE.lang == "en", "language kept")
 EV[APP .. ":error"]({ message = "Mets tes écouteurs ou la radio sur Spotify" })
 has(frame(), "Put your earbuds or the car radio on the Spotify station")
@@ -194,7 +196,21 @@ has(frame(), "Bass boost · Headphones / earbuds"); has(frame(), "+2 dB")
 assert(STORE.bass_earbuds == 2 and last_cmd() == "bass" and EMITS[#EMITS].p.car == 12 and EMITS[#EMITS].p.earbuds == 2, "earbuds change without touching car")
 press({ "LEFT" }); press({ "LEFT" })
 assert(STORE.bass_earbuds == 12 and EMITS[#EMITS].p.earbuds == 12 and EMITS[#EMITS].p.car == 12)
-for _ = 1, 4 do press({ "UP" }) end
+-- Party mode: outside car only, a plain saved on/off toggle (arrows or Enter/A)
+local function last_party()
+    for i = #EMITS, 1, -1 do if EMITS[i].p and EMITS[i].p.cmd == "party" then return EMITS[i].p end end
+end
+press({ "DOWN" })
+f = frame(); has(f, "Party mode (loud outside car)"); has(f, "Settings")
+press({ "RIGHT" })
+assert(STORE.party_mode == true, "Party mode saved on: " .. tostring(STORE.party_mode))
+assert(last_party() and last_party().on == true, "Party mode command on")
+has(frame(), "On")
+press({ "ENTER" })
+assert(STORE.party_mode == false and last_party().on == false, "A/Enter toggles Party mode off")
+press({ "LEFT" })
+assert(STORE.party_mode == true and last_party().on == true, "left toggles Party mode back on")
+for _ = 1, 5 do press({ "UP" }) end
 press({ "ENTER" })
 has(frame(), "Paramètres")
 press({ "BACKSPACE" })
@@ -209,7 +225,7 @@ assert(last_cmd() == "volume" and EMITS[#EMITS].p.percent == 80)
 has(frame(), "Son dans tes écouteurs")
 
 -- 17b. the account row: only A / Enter asks for the browser
-press({ "ENTER" }); for _ = 1, 5 do press({ "DOWN" }) end
+press({ "ENTER" }); for _ = 1, 6 do press({ "DOWN" }) end
 local before = #EMITS
 press({ "RIGHT" }); press({ "LEFT" })
 for i = before + 1, #EMITS do assert(EMITS[i].p.cmd ~= "login", "arrows do not link") end
@@ -315,7 +331,7 @@ fn english_by_default() {
     let lua = mlua::Lua::new();
     lua.globals().set("APP", "spotify").unwrap();
     lua.load(FAKE_VISE).set_name("fake_vise").exec().unwrap();
-    lua.load("STORE = { bass_car = 4, bass_earbuds = 10 }").exec().unwrap();
+    lua.load("STORE = { bass_car = 4, bass_earbuds = 10, party_mode = true }").exec().unwrap();
     lua.load(&src).set_name("spotify_phone.luau").exec().unwrap_or_else(|e| panic!("load: {e}"));
     lua.load(r#"
         PHONE_OPEN = true
@@ -325,6 +341,9 @@ fn english_by_default() {
         local bass
         for _, e in ipairs(EMITS) do if e.p and e.p.cmd == "bass" then bass = e.p end end
         assert(bass and bass.car == 4 and bass.earbuds == 10, "saved bass boosts are sent when the app opens")
+        local party
+        for _, e in ipairs(EMITS) do if e.p and e.p.cmd == "party" then party = e.p end end
+        assert(party and party.on == true, "saved Party mode is sent when the app opens")
         EV["spotify:error"]({ message = "Refusé: Premium requis ou playlist d'un autre compte" })
         has(frame(), "Refused: Premium needed")
         assert(STORE.lang == nil, "nothing written until the player chooses")

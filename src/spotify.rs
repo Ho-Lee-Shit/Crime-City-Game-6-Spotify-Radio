@@ -69,6 +69,7 @@ pub fn worker(rx: Receiver<String>) {
                 "volume" => volume = cmd["percent"].as_i64(),
                 "boost" => station_boost(cmd["db"].as_f64().unwrap_or(0.0)),
                 "bass" => station_bass(cmd["car"].as_f64().unwrap_or(0.0), cmd["earbuds"].as_f64().unwrap_or(0.0)),
+                "party" => station_party(cmd["on"].as_bool().unwrap_or(false)),
                 _ => acted |= guarded(|| sp.handle(&cmd)),
             }
         }
@@ -639,6 +640,23 @@ fn station_bass(car_db: f64, earbuds_db: f64) {
 fn bass_tenths(db: f64) -> u64 {
     let db = if db.is_finite() { db.clamp(0.0, 12.0) } else { 0.0 };
     (db * 10.0).round() as u64
+}
+
+/// Party mode (app Settings): experimental +50 dB input drive in the outside-car gain stage, with true-peak limiting.
+fn station_party(on: bool) {
+    let name: Vec<u16> = "vi_radio.asi".encode_utf16().chain([0]).collect();
+    unsafe {
+        let m = GetModuleHandleW(name.as_ptr());
+        if m.is_null() {
+            return;
+        }
+        let f = GetProcAddress(m, b"vi_inject_party_mode\0".as_ptr());
+        if f.is_null() {
+            return; // an older vi_radio without Party mode
+        }
+        let f: unsafe extern "system" fn(*const u64) -> u32 = std::mem::transmute(f);
+        f(&u64::from(on));
+    }
 }
 
 /// Does the game carry Spotify right now? Asks the bundled, patched vi_radio.asi

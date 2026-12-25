@@ -11,7 +11,7 @@
 > [Spotify APP MOD](https://github.com/LimPack1/Spotify-app-mod-GTVI) de LimPack et le
 > [fork Crime City Game 6 Spotify Radio](https://github.com/Ho-Lee-Shit/Crime-City-Game-6-Spotify-Radio).
 > La version contient l'appli de téléphone, le moteur radio et les corrections audio de LimPack, ainsi que les
-> corrections d'interface de la version 0.5.2 : The Vault garde son nom et son icône, tandis que la ligne donneuse
+> corrections d'interface de la version 0.6.0 : The Vault garde son nom et son icône, tandis que la ligne donneuse
 > cachée fournit le libellé et l'icône de Spotify. La page locale de configuration est aussi traduite en anglais.
 > Les réglages d'égalisation, de basses/aigus et de gain de loudness de l'ancienne version autonome ne sont
 > volontairement pas repris. **LimPack** doit être crédité pour l'appli et la base radio fusionnée ; la radio
@@ -36,6 +36,8 @@
 
 L'appli en jeu est en **anglais ou en français** : choisis avec l'écrou (en haut à droite du lecteur) → **Paramètres** → **Langue**.
 **Paramètres** a aussi **Bloquer les touches du jeu** (oui par défaut, voir « Si ça ne marche pas »). Les choix sont gardés d'une partie à l'autre.
+
+On y trouve aussi **Volume de la station**, **Basses · Autoradio**, **Basses · Écouteurs / oreillettes**, **Mode fête (fort hors voiture)** (Oui/Non) et **Compte Spotify**. Le **Mode fête** rend plus forts les haut-parleurs de la voiture entendus depuis l'extérieur : il ajoute **+50 dB de gain d'entrée à titre expérimental** au même étage que Volume de la station et suit les basses existantes. Les +50 dB sont une marge d'entrée, pas une promesse de +50 dB de volume de sortie. La lecture ordinaire comme le mode fête utilisent des dynamiques indépendantes pour les bandes basse et haute après une séparation linéaire en phase à 160 Hz (513 coefficients). Chaque bande possède son propre limiteur stéréo lié, suréchantillonné 8×, au relâchement lent : les crêtes de basses ne réduisent donc pas les médiums et aigus, et la forme d'onde des basses n'est pas continuellement écrasée. Les deux bandes ne sont recomposées qu'après limitation, puis passent par une garde finale douce de crêtes réelles. Le mode fête possède des filtres et limiteurs à part et utilise actuellement les mêmes plafonds équilibrés bas/haut et la même garde prudente à 0,94, sans atténuation de la bande basse ni accent sur les aigus ; le poids des basses passe avant l'ancien gain de sonorité du mode fête. La lecture ordinaire limite la bande basse à 0,95 et la bande haute à 0,50 ; l'égalisation des basses reste le moyen d'augmenter le niveau des basses. Le volume normal sans basses garde son trajet d'origine. Le mode est désactivé à l'intérieur de la voiture.
 
 | Lecteur | Bibliothèque | Recherche | Résultats | Playlist |
 |---|---|---|---|---|

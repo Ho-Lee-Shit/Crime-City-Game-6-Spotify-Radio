@@ -1,6 +1,6 @@
 [package]
 name = "vi_radio"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 description = "Crime City Game 6 Spotify Radio: Spotify on the radio wheel with The Vault left intact; merged from c4k3ss, LimPack and the Ho-Lee-Shit fork"
 license = "MIT"
